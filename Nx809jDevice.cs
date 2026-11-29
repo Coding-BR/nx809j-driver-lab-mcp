@@ -82,6 +82,16 @@ public sealed record TouchSpiTraceReadiness(
     string? Detail,
     DateTimeOffset CheckedAt);
 
+public sealed record AdbSyncTransportProbeResult(
+    string Status,
+    bool RoundTripPassed,
+    bool RemoteTemporaryFileRemoved,
+    bool LocalTemporaryFilesRemoved,
+    int ByteCount,
+    string? FailedStage,
+    string? Detail,
+    DateTimeOffset CheckedAt);
+
 public sealed class PerfettoSessionBusyException() : InvalidOperationException(
     "Perfetto já tem uma sessão ativa; nenhuma nova captura foi iniciada.")
 {
@@ -125,6 +135,94 @@ public sealed class Nx809jDevice(AdbClient adb)
     private const int TouchTraceRemoteTimeoutSeconds = 18;
     private const int TouchTraceRemoteKillGraceSeconds = 2;
     private const int TouchTraceAdbTimeoutSeconds = 25;
+
+    public async Task<AdbSyncTransportProbeResult> ProbeAdbSyncTransportAsync(
+        CancellationToken cancellationToken)
+    {
+        var device = await RequireNx809jAsync(cancellationToken);
+        var probeId = Guid.NewGuid().ToString("N");
+        var localDirectory = Path.Combine(Path.GetTempPath(), "NX809JDriverLab");
+        var localSource = Path.Combine(localDirectory, $"adb-sync-{probeId}.src");
+        var localCopy = Path.Combine(localDirectory, $"adb-sync-{probeId}.dst");
+        var remotePath = $"/data/local/tmp/nx809j-adb-sync-{probeId}.probe";
+        var expected = Encoding.ASCII.GetBytes($"NX809J-ADB-SYNC-PROBE-v1:{probeId}\n");
+        var stage = "write_local_probe";
+        string? failedStage = null;
+        string? detail = null;
+        var remoteMayExist = false;
+        var roundTripPassed = false;
+        var remoteRemoved = false;
+        var localRemoved = false;
+
+        try
+        {
+            Directory.CreateDirectory(localDirectory);
+            await File.WriteAllBytesAsync(localSource, expected, cancellationToken);
+            stage = "adb_push";
+            remoteMayExist = true;
+            await adb.RunAsync(["-s", device.Serial, "push", localSource, remotePath],
+                cancellationToken, 4096, 15);
+            stage = "adb_pull";
+            await adb.RunAsync(["-s", device.Serial, "pull", remotePath, localCopy],
+                cancellationToken, 4096, 15);
+            stage = "compare_bytes";
+            var received = await File.ReadAllBytesAsync(localCopy, cancellationToken);
+            roundTripPassed = received.AsSpan().SequenceEqual(expected);
+            if (!roundTripPassed)
+                throw new InvalidOperationException("Os bytes recebidos diferem do marcador temporário enviado.");
+        }
+        catch (Exception exception) when (exception is IOException or InvalidOperationException or TimeoutException)
+        {
+            failedStage = stage;
+            detail = exception.Message.Replace(device.Serial, "[serial]", StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            if (remoteMayExist)
+            {
+                try
+                {
+                    await adb.RunAsync(["-s", device.Serial, "shell", "rm", "-f", remotePath],
+                        CancellationToken.None, 4096, 10);
+                    await adb.RunAsync(["-s", device.Serial, "shell", "test", "!", "-e", remotePath],
+                        CancellationToken.None, 4096, 10);
+                    remoteRemoved = true;
+                }
+                catch (Exception exception) when (exception is IOException or InvalidOperationException or TimeoutException)
+                {
+                    if (failedStage is null)
+                    {
+                        failedStage = "cleanup_remote_probe";
+                        detail = exception.Message.Replace(device.Serial, "[serial]", StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+            }
+            else
+            {
+                remoteRemoved = true;
+            }
+
+            try
+            {
+                if (File.Exists(localSource)) File.Delete(localSource);
+                if (File.Exists(localCopy)) File.Delete(localCopy);
+                localRemoved = true;
+            }
+            catch (IOException exception)
+            {
+                if (failedStage is null)
+                {
+                    failedStage = "cleanup_local_probe";
+                    detail = exception.Message;
+                }
+            }
+        }
+
+        var passed = roundTripPassed && remoteRemoved && localRemoved;
+        return new AdbSyncTransportProbeResult(
+            passed ? "passed" : "failed", roundTripPassed, remoteRemoved, localRemoved,
+            expected.Length, failedStage, detail, DateTimeOffset.UtcNow);
+    }
 
     public async Task<TouchSpiTraceReadiness> InspectTouchSpiTraceReadinessAsync(
         CancellationToken cancellationToken)

@@ -30,6 +30,11 @@ public sealed class Nx809jMcpTools(Nx809jDevice device, HubPublisher hub)
     public Task<TouchSpiTraceReadiness> InspectTouchSpiReadiness(CancellationToken cancellationToken = default) =>
         device.InspectTouchSpiTraceReadinessAsync(cancellationToken);
 
+    [McpServerTool(Name = "probe_nx809j_adb_sync_transport", UseStructuredContent = true),
+     Description("Faz uma transferência binária de ida e volta de um marcador aleatório pequeno usando adb push/pull em /data/local/tmp; remove o arquivo remoto e os arquivos locais temporários e retorna o estado da limpeza. Não usa root, não inicia Perfetto e não altera tracefs.")]
+    public Task<AdbSyncTransportProbeResult> ProbeAdbSyncTransport(CancellationToken cancellationToken = default) =>
+        device.ProbeAdbSyncTransportAsync(cancellationToken);
+
     [McpServerTool(Name = "capture_nx809j_touch_spi_trace", UseStructuredContent = true),
      Description("Retorna status estruturado para uma captura Perfetto de 8 segundos, limitada a 4 MiB, com eventos SPI/IRQ fixos. Só invoque após consentimento atual e prontidão para um toque. Exige ROM userdebug; recusa uma sessão Perfetto já ativa; o processo no aparelho tem timeout e encerramento forçado de segurança. Não altera tracefs nem carrega módulos; salva localmente e não publica no Hub. O trace não é um grafo de chamadas C nem valida um candidato.")]
     public async Task<TouchSpiTraceOutcome> CaptureTouchSpiTrace(
