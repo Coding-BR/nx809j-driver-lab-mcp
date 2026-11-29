@@ -26,7 +26,7 @@ public sealed class Nx809jMcpTools(Nx809jDevice device, HubPublisher hub)
         device.CollectKheadersModuleAsync(cancellationToken);
 
     [McpServerTool(Name = "inspect_nx809j_touch_spi_readiness", UseStructuredContent = true),
-     Description("Consulta somente leitura o estado das sessões Perfetto, a presença de /system/bin/timeout e os IDs dos tracepoints SPI/IRQ fixos. Não inicia captura nem altera tracefs; status ready não substitui consentimento atual.")]
+     Description("Consulta somente leitura as sessões Perfetto, o watchdog, os IDs fixos SPI/IRQ e uma ida-e-volta inofensiva de stdin/stdout no adb exec-out para diagnosticar o transporte. Não inicia captura nem altera tracefs; status ready não substitui consentimento atual.")]
     public Task<TouchSpiTraceReadiness> InspectTouchSpiReadiness(CancellationToken cancellationToken = default) =>
         device.InspectTouchSpiTraceReadinessAsync(cancellationToken);
 

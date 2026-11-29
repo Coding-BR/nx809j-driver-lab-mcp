@@ -74,6 +74,8 @@ public sealed record TouchSpiTraceReadiness(
     int RequiredTracepointCount,
     bool PerfettoAvailable,
     bool WatchdogAvailable,
+    bool ExecOutStdinRoundTrip,
+    string? PerfettoVersion,
     string Model,
     string KernelRelease,
     string? Detail,
@@ -121,7 +123,7 @@ public sealed class Nx809jDevice(AdbClient adb)
         var buildType = await GetPropAsync(device.Serial, "ro.build.type", cancellationToken);
         if (!string.Equals(buildType, "userdebug", StringComparison.Ordinal))
             return new TouchSpiTraceReadiness("unsupported", null, 0, TouchTraceEvents.Length,
-                false, false, device.Model, kernelRelease,
+                false, false, false, null, device.Model, kernelRelease,
                 $"A coleta requer userdebug; o aparelho informou '{buildType}'.", DateTimeOffset.UtcNow);
 
         await EnsureRootAsync(device.Serial, cancellationToken);
@@ -129,7 +131,7 @@ public sealed class Nx809jDevice(AdbClient adb)
         var watchdogAvailable = await IsExecutableAsync(device.Serial, "/system/bin/timeout", cancellationToken);
         if (!perfettoAvailable || !watchdogAvailable)
             return new TouchSpiTraceReadiness("unsupported", null, 0, TouchTraceEvents.Length,
-                perfettoAvailable, watchdogAvailable, device.Model, kernelRelease,
+                perfettoAvailable, watchdogAvailable, false, null, device.Model, kernelRelease,
                 "Perfetto ou o watchdog /system/bin/timeout não está disponível.", DateTimeOffset.UtcNow);
 
         var state = await adb.RunAsync(
@@ -138,8 +140,34 @@ public sealed class Nx809jDevice(AdbClient adb)
             state.Text, @"(?m)^\s*Tracing sessions:\s*(?<count>\d+)\b", RegexOptions.CultureInvariant);
         if (!sessionMatch.Success || !int.TryParse(sessionMatch.Groups["count"].Value, out var activeSessions))
             return new TouchSpiTraceReadiness("unknown", null, 0, TouchTraceEvents.Length,
-                perfettoAvailable, watchdogAvailable, device.Model, kernelRelease,
+                perfettoAvailable, watchdogAvailable, false, null, device.Model, kernelRelease,
                 "Perfetto não retornou a contagem de sessões; não inicie uma captura.", DateTimeOffset.UtcNow);
+
+        var execOutStdinRoundTrip = false;
+        var sentinel = Encoding.ASCII.GetBytes("nx809j-driver-lab-stdin-probe-v1\n");
+        try
+        {
+            var echo = await adb.RunBinaryWithInputAsync(
+                ["-s", device.Serial, "exec-out", "/system/bin/cat"], sentinel,
+                cancellationToken, 128, 5);
+            execOutStdinRoundTrip = echo.AsSpan().SequenceEqual(sentinel);
+        }
+        catch (Exception exception) when (exception is TimeoutException or InvalidOperationException)
+        {
+            // Report the transport probe as failed without blocking the remaining read-only checks.
+        }
+
+        string? perfettoVersion = null;
+        try
+        {
+            perfettoVersion = (await adb.RunAsync(
+                ["-s", device.Serial, "exec-out", "/system/bin/perfetto", "--version"],
+                cancellationToken, 4096, 10)).Text;
+        }
+        catch (InvalidOperationException)
+        {
+            // The shell query below remains the authoritative session-state check.
+        }
 
         var availableTracepoints = 0;
         foreach (var traceEvent in TouchTraceEvents)
@@ -160,14 +188,18 @@ public sealed class Nx809jDevice(AdbClient adb)
 
         var status = activeSessions > 0 ? "busy"
             : availableTracepoints != TouchTraceEvents.Length ? "unsupported"
+            : !execOutStdinRoundTrip ? "transport_failed"
             : "ready";
         var detail = activeSessions > 0
             ? "Existe sessão Perfetto ativa; nenhuma nova captura deve começar."
             : availableTracepoints != TouchTraceEvents.Length
                 ? "Um ou mais tracepoints SPI/IRQ fixos não estão disponíveis."
+                : !execOutStdinRoundTrip
+                    ? "A prova de ida e volta de stdin/stdout pelo adb exec-out falhou; não inicie captura."
                 : "Pré-checagens passaram; a captura ainda exige consentimento atual do usuário.";
         return new TouchSpiTraceReadiness(status, activeSessions, availableTracepoints,
-            TouchTraceEvents.Length, perfettoAvailable, watchdogAvailable, device.Model,
+            TouchTraceEvents.Length, perfettoAvailable, watchdogAvailable, execOutStdinRoundTrip,
+            perfettoVersion, device.Model,
             kernelRelease, detail, DateTimeOffset.UtcNow);
     }
 
