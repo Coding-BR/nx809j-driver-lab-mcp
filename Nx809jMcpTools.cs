@@ -39,6 +39,11 @@ public sealed class Nx809jMcpTools(Nx809jDevice device, HubPublisher hub)
         CancellationToken cancellationToken = default) =>
         device.RunRootCommandAsync(command, allowTemporaryChanges, timeoutSeconds, cancellationToken);
 
+    [McpServerTool(Name = "collect_nx809j_kheaders_module", UseStructuredContent = true),
+     Description("Copia somente o arquivo fixo /system_dlkm/lib/modules/kheaders.ko do NX809J para armazenamento local, depois de validar UID 0, tamanho máximo de 20 MiB e ELF64/AArch64. Retorna caminho local e SHA-256. É uma leitura: não carrega o módulo nem envia o arquivo ao Hub.")]
+    public Task<CollectedDeviceArtifact> CollectKheadersModule(CancellationToken cancellationToken = default) =>
+        device.CollectKheadersModuleAsync(cancellationToken);
+
     [McpServerTool(Name = "get_nx809j_hub_status", UseStructuredContent = true),
      Description("Consulta o MCP remoto do Hub pelo endpoint HTTPS. A presença assinada deste cliente é registrada ao iniciar o servidor e não representa contribuição técnica.")]
     public Task<HubConnectionStatus> GetHubStatus(CancellationToken cancellationToken = default) =>

@@ -41,6 +41,7 @@ Restart the AI client. The Hub MCP endpoint is `https://redmagic.idealcreative.c
 - `collect_nx809j_kernel_diagnostics` reads `/proc/modules` and filtered touch/input/I2C/SPI kernel messages. It returns data locally; it does not publish it.
 - `run_nx809j_root_command` runs an explicit command as UID 0, captures at most 64 Ki characters, and applies a timeout. Read mode accepts an allowlist of diagnostic tools. With `allow_temporary_changes=true`, only tracefs toggles, `insmod` from the MCP staging directory, and `rmmod` are accepted; destructive operations are refused.
 - `stage_nx809j_candidate_module` copies a local `.ko` to a protected temporary directory on the phone only if it is ELF64/AArch64 and its SHA-256 matches the Hub's recorded candidate hash. It does not load the module.
+- `collect_nx809j_kheaders_module` reads only `/system_dlkm/lib/modules/kheaders.ko`, checks its size and ELF architecture, and saves it under the current Windows user's local app-data directory with a content-addressed filename. It does not load or publish the module.
 - `get_nx809j_hub_status`, `search_nx809j_drivers`, `get_nx809j_driver_status`, and `get_nx809j_function_evidence` query the Hub through remote MCP.
 - `publish_nx809j_driver_evidence` sends evidence bytes and a function-level discovery to the Hub through signed MCP tools. It requires a module, exact mapped function key, an artifact SHA-256 listed by the Hub, a factual claim, JSON value, evidence text, and tool/version.
 
@@ -73,3 +74,7 @@ zcat /proc/config.gz | grep -E '^(CONFIG_MODVERSIONS|CONFIG_EXTENDED_MODVERSIONS
 ~~~
 
 This reports configuration flags only. It does not provide Module.symvers or prove that a candidate matches the running kernel ABI.
+
+## Read-only kheaders collection
+
+`collect_nx809j_kheaders_module` is a bounded way to retrieve the device's fixed `system_dlkm` kheaders module for offline inspection. It streams the file through `adb exec-out su 0 cat` because ordinary `adb pull` may be denied by device permissions; it does not stage a copy on the phone. The MCP validates the running model, root, remote file size, ELF64/AArch64 identity, and local SHA-256. The resulting `.ko` stays local; the tool does not insert it into the kernel or send it to the Hub. An AI can extract the embedded header archive offline, compare the module's vermagic and symbol CRCs with the stock reference, and keep the result on **HOLD** if any identity differs.

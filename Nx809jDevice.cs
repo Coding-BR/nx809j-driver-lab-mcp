@@ -36,6 +36,15 @@ public sealed record StagedKernelModule(
     bool HubCandidateHashMatched,
     string Instruction);
 
+public sealed record CollectedDeviceArtifact(
+    string Model,
+    string ArtifactKind,
+    string RemotePath,
+    string LocalPath,
+    long ByteSize,
+    string Sha256,
+    DateTimeOffset CollectedAt);
+
 public sealed class Nx809jDevice(AdbClient adb)
 {
     private static readonly Regex PersistentOrDestructive = new(
@@ -167,6 +176,61 @@ public sealed class Nx809jDevice(AdbClient adb)
 
         return new StagedKernelModule(moduleName, remotePath, sha256, bytes.Length, true,
             $"Para carregar somente durante o teste, chame run_nx809j_root_command com command=insmod {remotePath} e allow_temporary_changes=true. Remova o módulo com rmmod quando o teste terminar.");
+    }
+
+    public async Task<CollectedDeviceArtifact> CollectKheadersModuleAsync(CancellationToken cancellationToken)
+    {
+        const string remotePath = "/system_dlkm/lib/modules/kheaders.ko";
+        const long maximumBytes = 20 * 1024 * 1024;
+
+        var device = await RequireNx809jAsync(cancellationToken);
+        await EnsureRootAsync(device.Serial, cancellationToken);
+
+        var sizeResult = await RunRootCommandAsync($"stat -c %s {remotePath}", false, 15, cancellationToken);
+        if (!long.TryParse(sizeResult.Output.Trim(), out var remoteSize) || remoteSize is < 20 or > maximumBytes)
+            throw new InvalidOperationException("O kheaders.ko do aparelho não tem tamanho válido ou excede o limite local de 20 MiB.");
+
+        var artifactDirectory = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "NX809JDriverLab", "MCP", "artifacts");
+        Directory.CreateDirectory(artifactDirectory);
+        var stagingPath = Path.Combine(artifactDirectory, $".kheaders-{Guid.NewGuid():N}.ko.part");
+
+        try
+        {
+            var bytes = await adb.RunBinaryAsync(
+                ["-s", device.Serial, "exec-out", "su", "0", "cat", remotePath],
+                cancellationToken, checked((int)maximumBytes), 120);
+            if (bytes.LongLength != remoteSize)
+                throw new InvalidOperationException("O tamanho do fluxo binário não corresponde ao tamanho lido no telefone.");
+            if (bytes.Length < 20 || bytes[0] != 0x7F || bytes[1] != (byte)'E' || bytes[2] != (byte)'L' ||
+                bytes[3] != (byte)'F' || bytes[4] != 2 || bytes[5] != 1 ||
+                BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(18, 2)) != 183)
+                throw new InvalidOperationException("O arquivo transferido não é um módulo ELF64 little-endian AArch64.");
+
+            var sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
+            var finalPath = Path.Combine(artifactDirectory, $"kheaders-{sha256}.ko");
+            if (File.Exists(finalPath))
+            {
+                var existingHash = Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(finalPath, cancellationToken)));
+                if (!string.Equals(existingHash, sha256, StringComparison.Ordinal))
+                    throw new InvalidOperationException("O arquivo local existente não corresponde ao SHA-256 calculado.");
+            }
+            else
+            {
+                await File.WriteAllBytesAsync(stagingPath, bytes, cancellationToken);
+                File.Move(stagingPath, finalPath);
+            }
+
+            return new CollectedDeviceArtifact(
+                device.Model, "system_dlkm_kheaders_module", remotePath, finalPath,
+                bytes.LongLength, sha256, DateTimeOffset.UtcNow);
+        }
+        finally
+        {
+            if (File.Exists(stagingPath))
+                File.Delete(stagingPath);
+        }
     }
 
     private async Task<ConnectedDevice> RequireNx809jAsync(CancellationToken cancellationToken)
