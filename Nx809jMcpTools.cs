@@ -26,7 +26,7 @@ public sealed class Nx809jMcpTools(Nx809jDevice device, HubPublisher hub)
         device.CollectKheadersModuleAsync(cancellationToken);
 
     [McpServerTool(Name = "inspect_nx809j_touch_spi_readiness", UseStructuredContent = true),
-     Description("Consulta somente leitura as sessões Perfetto, o watchdog, os IDs fixos SPI/IRQ e uma ida-e-volta inofensiva de stdin/stdout no adb shell -T. Não inicia captura nem altera tracefs; status ready não substitui consentimento atual.")]
+     Description("Consulta as sessões Perfetto, o watchdog e os IDs fixos SPI/IRQ. Testa entrada pelo stdin e retorno em Base64 no adb shell -T com um marcador inofensivo. Status ready ainda exige consentimento atual para a captura.")]
     public Task<TouchSpiTraceReadiness> InspectTouchSpiReadiness(CancellationToken cancellationToken = default) =>
         device.InspectTouchSpiTraceReadinessAsync(cancellationToken);
 
@@ -36,7 +36,7 @@ public sealed class Nx809jMcpTools(Nx809jDevice device, HubPublisher hub)
         device.ProbeAdbSyncTransportAsync(cancellationToken);
 
     [McpServerTool(Name = "capture_nx809j_touch_spi_trace", UseStructuredContent = true),
-     Description("Retorna status estruturado para uma captura Perfetto de 8 segundos, limitada a 4 MiB, com eventos SPI/IRQ fixos. Só invoque após consentimento atual e prontidão para um toque. Exige ROM userdebug; recusa uma sessão Perfetto já ativa; o processo no aparelho tem timeout e encerramento forçado de segurança. Não altera tracefs nem carrega módulos; salva localmente e não publica no Hub. O trace não é um grafo de chamadas C nem valida um candidato.")]
+     Description("Captura 8 segundos de eventos fixos SPI/IRQ via Perfetto em ROM userdebug, com watchdog no aparelho. Só invoque após consentimento atual e prontidão para um toque. Exige zero sessões Perfetto ativas. Envia a configuração pelo stdin, lê o trace em Base64 e salva até 4 MiB no computador.")]
     public async Task<TouchSpiTraceOutcome> CaptureTouchSpiTrace(
         [Description("Confirme true somente após o usuário autorizar esta coleta limitada e informar que está pronto para o toque físico.")] bool consentToOneBoundedCapture,
         CancellationToken cancellationToken = default)
@@ -60,25 +60,22 @@ public sealed class Nx809jMcpTools(Nx809jDevice device, HubPublisher hub)
         }
         catch (TouchTraceStageException exception)
         {
-            var failureCode = exception.TimedOut ? "host_timeout" : $"{exception.Stage}_failed";
-            var cleanup = exception.RemoteTemporaryFilesCleaned switch
+            var failureCode = exception.InnerException switch
             {
-                true => " Temporários remotos removidos.",
-                false => " Não confirmei a limpeza dos temporários remotos; consulte a prontidão antes de prosseguir.",
-                _ => string.Empty
+                TimeoutException => "host_timeout",
+                AdbCommandFailedException { ExitCode: 124 } when exception.Stage == "run_perfetto" => "device_timeout",
+                _ => $"{exception.Stage}_failed"
             };
+            var detail = $"Etapa {exception.Stage}: {exception.Message}";
+            if (failureCode is "host_timeout" or "device_timeout")
+                detail += " Consulte a prontidão do Perfetto antes de uma nova coleta.";
             return new TouchSpiTraceOutcome("failed", failureCode,
-                $"Etapa {exception.Stage}: {exception.Message}{cleanup}", null);
+                detail, null);
         }
         catch (TimeoutException)
         {
             return new TouchSpiTraceOutcome("failed", "host_timeout",
                 "ADB excedeu o limite local durante uma checagem; o estado do Perfetto precisa ser consultado antes de nova tentativa.", null);
-        }
-        catch (InvalidOperationException exception) when (exception.Message.Contains("código 124", StringComparison.OrdinalIgnoreCase))
-        {
-            return new TouchSpiTraceOutcome("failed", "device_timeout",
-                "O watchdog do aparelho encerrou o comando Perfetto ao atingir o limite de segurança; nenhum trace válido foi salvo.", null);
         }
         catch (InvalidOperationException)
         {

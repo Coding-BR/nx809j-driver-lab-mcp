@@ -100,12 +100,9 @@ public sealed class PerfettoSessionBusyException() : InvalidOperationException(
 public sealed class TouchTraceStageException(
     string stage,
     string detail,
-    bool timedOut,
     Exception innerException) : Exception(detail, innerException)
 {
     public string Stage { get; } = stage;
-    public bool TimedOut { get; } = timedOut;
-    public bool? RemoteTemporaryFilesCleaned { get; internal set; }
 }
 
 public sealed class Nx809jDevice(AdbClient adb)
@@ -132,6 +129,7 @@ public sealed class Nx809jDevice(AdbClient adb)
 
     private const int TouchTraceDurationMilliseconds = 8_000;
     private const int TouchTraceMaximumOutputBytes = 4 * 1024 * 1024;
+    private const int TouchTraceMaximumEncodedBytes = (TouchTraceMaximumOutputBytes + 2) / 3 * 4 + 2;
     private const int TouchTraceRemoteTimeoutSeconds = 18;
     private const int TouchTraceRemoteKillGraceSeconds = 2;
     private const int TouchTraceAdbTimeoutSeconds = 25;
@@ -253,21 +251,7 @@ public sealed class Nx809jDevice(AdbClient adb)
                 perfettoAvailable, watchdogAvailable, false, null, device.Model, kernelRelease,
                 "Perfetto não retornou a contagem de sessões; não inicie uma captura.", DateTimeOffset.UtcNow);
 
-        var adbShellStdinRoundTrip = false;
-        var sentinel = Encoding.ASCII.GetBytes("nx809j-driver-lab-stdin-probe-v1");
-        try
-        {
-            var echo = await adb.RunBinaryWithInputAsync(
-                ["-s", device.Serial, "shell", "-T", "/system/bin/cat"], sentinel,
-                cancellationToken, 128, 5);
-            var echoedText = Encoding.ASCII.GetString(echo).Replace("\r\n", "\n", StringComparison.Ordinal).TrimEnd('\n');
-            adbShellStdinRoundTrip = string.Equals(echoedText, Encoding.ASCII.GetString(sentinel), StringComparison.Ordinal);
-        }
-        catch (Exception exception) when (exception is TimeoutException or InvalidOperationException)
-        {
-            // Report the transport probe as failed without blocking the remaining read-only checks.
-        }
-
+        var adbShellStdinRoundTrip = await ProbeTouchTracePipeAsync(device.Serial, cancellationToken);
         string? perfettoVersion = null;
         try
         {
@@ -277,7 +261,7 @@ public sealed class Nx809jDevice(AdbClient adb)
         }
         catch (InvalidOperationException)
         {
-            // The shell query below remains the authoritative session-state check.
+            // The version is informational. The session query controls readiness.
         }
 
         var availableTracepoints = 0;
@@ -306,13 +290,36 @@ public sealed class Nx809jDevice(AdbClient adb)
             : availableTracepoints != TouchTraceEvents.Length
                 ? "Um ou mais tracepoints SPI/IRQ fixos não estão disponíveis."
                 : !adbShellStdinRoundTrip
-                    ? "A prova de ida e volta de stdin/stdout pelo adb shell -T falhou; não inicie captura."
+                    ? "A prova de envio pelo stdin e retorno em Base64 pelo adb shell -T falhou; não inicie captura."
                 : "Pré-checagens passaram; a captura ainda exige consentimento atual do usuário.";
         return new TouchSpiTraceReadiness(status, activeSessions, availableTracepoints,
             TouchTraceEvents.Length, perfettoAvailable, watchdogAvailable, adbShellStdinRoundTrip,
             perfettoVersion, device.Model,
             kernelRelease, detail, DateTimeOffset.UtcNow);
     }
+
+    private async Task<bool> ProbeTouchTracePipeAsync(string serial, CancellationToken cancellationToken)
+    {
+        var marker = Encoding.ASCII.GetBytes("nx809j-driver-lab-stdin-probe-v2\n");
+        try
+        {
+            var output = await RunTouchTracePipeAsync(serial, "/system/bin/timeout -k 2s 3s /system/bin/cat",
+                marker, cancellationToken, 128, 6);
+            return Convert.FromBase64String(Encoding.ASCII.GetString(output)).AsSpan().SequenceEqual(marker);
+        }
+        catch (Exception exception) when (exception is TimeoutException or InvalidOperationException or IOException or FormatException)
+        {
+            return false;
+        }
+    }
+
+    private Task<byte[]> RunTouchTracePipeAsync(
+        string serial, string fixedCommand, ReadOnlyMemory<byte> input, CancellationToken cancellationToken,
+        int maximumOutputBytes, int timeoutSeconds) =>
+        // Keep a Perfetto or watchdog failure visible even when base64 exits successfully.
+        adb.RunBinaryWithInputAsync(
+            ["-s", serial, "shell", "-T", $"set -o pipefail; {fixedCommand} | /system/bin/base64 -w 0"],
+            input, cancellationToken, maximumOutputBytes, timeoutSeconds);
 
     private async Task<bool> IsExecutableAsync(
         string serial, string path, CancellationToken cancellationToken)
@@ -451,35 +458,14 @@ public sealed class Nx809jDevice(AdbClient adb)
             ["-s", device.Serial, "shell", "uname", "-r"], cancellationToken, 4096, 10)).Text;
         await EnsureRootAsync(device.Serial, cancellationToken);
 
-        try
-        {
-            await adb.RunAsync(
-                ["-s", device.Serial, "shell", "test", "-x", "/system/bin/perfetto"], cancellationToken, 4096, 10);
-        }
-        catch (InvalidOperationException ex)
-        {
-            throw new NotSupportedException("/system/bin/perfetto não está disponível; a coleta parou sem tocar no tracefs.", ex);
-        }
+        if (!await IsExecutableAsync(device.Serial, "/system/bin/perfetto", cancellationToken))
+            throw new NotSupportedException("/system/bin/perfetto não está disponível no aparelho.");
 
-        try
-        {
-            await adb.RunAsync(
-                ["-s", device.Serial, "shell", "test", "-x", "/system/bin/timeout"], cancellationToken, 4096, 10);
-        }
-        catch (InvalidOperationException ex)
-        {
-            throw new NotSupportedException("/system/bin/timeout não está disponível para limitar o processo Perfetto no aparelho.", ex);
-        }
+        if (!await IsExecutableAsync(device.Serial, "/system/bin/timeout", cancellationToken))
+            throw new NotSupportedException("/system/bin/timeout não está disponível para limitar o processo Perfetto no aparelho.");
 
-        var perfettoState = await adb.RunAsync(
-            ["-s", device.Serial, "shell", "/system/bin/perfetto", "--query"], cancellationToken, 65_536, 10);
-        var activeSessionMatch = Regex.Match(
-            perfettoState.Text, @"(?m)^\s*Tracing sessions:\s*(?<count>\d+)\b",
-            RegexOptions.CultureInvariant);
-        if (!activeSessionMatch.Success || !int.TryParse(activeSessionMatch.Groups["count"].Value, out var activeSessions))
-            throw new NotSupportedException("Perfetto não retornou a contagem de sessões; a coleta parou sem iniciar um trace.");
-        if (activeSessions > 0)
-            throw new PerfettoSessionBusyException();
+        if (!await ProbeTouchTracePipeAsync(device.Serial, cancellationToken))
+            throw new NotSupportedException("O transporte de configuração pelo stdin e trace em Base64 não está disponível.");
 
         foreach (var traceEvent in TouchTraceEvents)
         {
@@ -506,84 +492,44 @@ public sealed class Nx809jDevice(AdbClient adb)
         foreach (var traceEvent in TouchTraceEvents)
             config.Append("ftrace_events: \"").Append(traceEvent.Group).Append('/').Append(traceEvent.Name).AppendLine("\"");
         config.AppendLine("} } }");
+
         var artifactDirectory = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "NX809JDriverLab", "MCP", "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        var transferId = Guid.NewGuid().ToString("N");
-        var configPath = Path.Combine(artifactDirectory, $".touch-spi-{transferId}.pbtxt");
-        var stagingPath = Path.Combine(artifactDirectory, $".touch-spi-{transferId}.trace.part");
-        var remoteConfigPath = $"/data/local/tmp/nx809j-touch-spi-{transferId}.pbtxt";
-        var remoteTracePath = $"/data/local/tmp/nx809j-touch-spi-{transferId}.perfetto-trace";
-        var traceBytes = Array.Empty<byte>();
-        var traceFileSize = 0L;
-        var remoteFilesMayExist = false;
-        var remoteCleanupAttempted = false;
-        var remoteTemporaryFilesCleaned = false;
-        var stage = "write_local_config";
-        TouchTraceStageException? stageFailure = null;
+        var stagingPath = Path.Combine(artifactDirectory, $".touch-spi-{Guid.NewGuid():N}.trace.part");
+        var stage = "prepare_local_storage";
 
         try
         {
-            await File.WriteAllTextAsync(configPath, config.ToString(), new UTF8Encoding(false), cancellationToken);
-            remoteFilesMayExist = true;
-            stage = "push_config";
-            await adb.RunAsync(
-                ["-s", device.Serial, "push", configPath, remoteConfigPath], cancellationToken, 4096, 15);
+            Directory.CreateDirectory(artifactDirectory);
+            var configBytes = Encoding.UTF8.GetBytes(config.ToString().ReplaceLineEndings("\n"));
+
+            stage = "query_perfetto";
+            var perfettoState = await adb.RunAsync(
+                ["-s", device.Serial, "shell", "/system/bin/perfetto", "--query"], cancellationToken, 65_536, 10);
+            var activeSessionMatch = Regex.Match(
+                perfettoState.Text, @"(?m)^\s*Tracing sessions:\s*(?<count>\d+)\b",
+                RegexOptions.CultureInvariant);
+            if (!activeSessionMatch.Success || !int.TryParse(activeSessionMatch.Groups["count"].Value, out var activeSessions))
+                throw new NotSupportedException("Perfetto não retornou a contagem de sessões; a coleta parou sem iniciar um trace.");
+            if (activeSessions > 0)
+                throw new PerfettoSessionBusyException();
 
             stage = "run_perfetto";
-            await adb.RunAsync(
-                ["-s", device.Serial, "shell", "-T", "/system/bin/timeout", "-k",
-                 $"{TouchTraceRemoteKillGraceSeconds}s", $"{TouchTraceRemoteTimeoutSeconds}s",
-                 "/system/bin/perfetto", "--txt", "-c", remoteConfigPath, "-o", remoteTracePath],
-                cancellationToken, 4096, TouchTraceAdbTimeoutSeconds);
+            var encodedTrace = await RunTouchTracePipeAsync(device.Serial,
+                $"/system/bin/timeout -k {TouchTraceRemoteKillGraceSeconds}s {TouchTraceRemoteTimeoutSeconds}s /system/bin/perfetto --txt -c - -o -",
+                configBytes, cancellationToken, TouchTraceMaximumEncodedBytes, TouchTraceAdbTimeoutSeconds);
 
-            stage = "stat_trace";
-            var sizeResult = await adb.RunAsync(
-                ["-s", device.Serial, "shell", "stat", "-c", "%s", remoteTracePath],
-                cancellationToken, 4096, 10);
-            if (!long.TryParse(sizeResult.Text.Trim(), out traceFileSize) || traceFileSize < 32)
-                throw new InvalidOperationException("Perfetto encerrou sem produzir um trace válido; nenhum arquivo de evidência foi gravado.");
-            if (traceFileSize > TouchTraceMaximumOutputBytes)
-                throw new InvalidOperationException($"O trace no aparelho excedeu o limite de {TouchTraceMaximumOutputBytes} bytes; a cópia foi recusada.");
+            stage = "decode_trace";
+            var traceBytes = Convert.FromBase64String(Encoding.ASCII.GetString(encodedTrace));
+            if (traceBytes.Length is < 32 or > TouchTraceMaximumOutputBytes)
+                throw new InvalidOperationException($"Tamanho do trace fora do intervalo aceito (32 a {TouchTraceMaximumOutputBytes} bytes).");
 
-            stage = "pull_trace";
-            await adb.RunAsync(
-                ["-s", device.Serial, "pull", remoteTracePath, stagingPath],
-                cancellationToken, 4096, TouchTraceAdbTimeoutSeconds);
-            traceBytes = await File.ReadAllBytesAsync(stagingPath, cancellationToken);
-            if (traceBytes.LongLength != traceFileSize || traceBytes.Length < 32)
-                throw new InvalidOperationException("O tamanho do trace recebido não corresponde ao arquivo temporário no aparelho.");
-        }
-        catch (Exception exception) when (exception is InvalidOperationException or TimeoutException or IOException)
-        {
-            var safeDetail = exception.Message.Replace(device.Serial, "[serial]", StringComparison.OrdinalIgnoreCase);
-            stageFailure = new TouchTraceStageException(stage, safeDetail, exception is TimeoutException, exception);
-            throw stageFailure;
-        }
-        finally
-        {
-            if (remoteFilesMayExist && !remoteCleanupAttempted)
-            {
-                remoteCleanupAttempted = true;
-                remoteTemporaryFilesCleaned = await TryCleanupRemoteTouchTraceAsync(
-                    device.Serial, remoteConfigPath, remoteTracePath);
-            }
-            if (stageFailure is not null && remoteFilesMayExist)
-                stageFailure.RemoteTemporaryFilesCleaned = remoteTemporaryFilesCleaned;
-            if (File.Exists(configPath))
-                File.Delete(configPath);
-            if (File.Exists(stagingPath))
-                File.Delete(stagingPath);
-        }
-
-        var sha256 = Convert.ToHexStringLower(SHA256.HashData(traceBytes));
-        var collectedAt = DateTimeOffset.UtcNow;
-        var finalPath = Path.Combine(artifactDirectory, $"touch-spi-{sha256}.perfetto-trace");
-        var metadataPath = Path.Combine(artifactDirectory, $"touch-spi-{sha256}.json");
-
-        try
-        {
+            stage = "save_trace";
+            var sha256 = Convert.ToHexStringLower(SHA256.HashData(traceBytes));
+            var collectedAt = DateTimeOffset.UtcNow;
+            var finalPath = Path.Combine(artifactDirectory, $"touch-spi-{sha256}.perfetto-trace");
+            var metadataPath = Path.Combine(artifactDirectory, $"touch-spi-{sha256}.json");
             if (File.Exists(finalPath))
             {
                 var existingHash = Convert.ToHexStringLower(
@@ -598,6 +544,8 @@ public sealed class Nx809jDevice(AdbClient adb)
             }
 
             var traceEventNames = TouchTraceEvents.Select(traceEvent => $"{traceEvent.Group}/{traceEvent.Name}").ToArray();
+            // The result keeps this field for callers of the older transport. The pipe creates no remote files.
+            const bool remoteTemporaryFilesCleaned = true;
             var metadata = new
             {
                 schemaVersion = 1,
@@ -606,6 +554,7 @@ public sealed class Nx809jDevice(AdbClient adb)
                 buildType,
                 kernelRelease,
                 source = "Perfetto linux.ftrace",
+                transport = "ADB shell -T with Perfetto stdin and Base64 stdout",
                 durationMilliseconds = TouchTraceDurationMilliseconds,
                 maximumTraceBytes = TouchTraceMaximumOutputBytes,
                 traceEvents = traceEventNames,
@@ -624,40 +573,16 @@ public sealed class Nx809jDevice(AdbClient adb)
                 traceEventNames, finalPath, metadataPath, traceBytes.LongLength, sha256, collectedAt,
                 metadata.interpretationLimitations, remoteTemporaryFilesCleaned);
         }
+        catch (Exception exception) when (exception is not PerfettoSessionBusyException &&
+            exception is InvalidOperationException or TimeoutException or IOException or UnauthorizedAccessException or FormatException)
+        {
+            var safeDetail = exception.Message.Replace(device.Serial, "[serial]", StringComparison.OrdinalIgnoreCase);
+            throw new TouchTraceStageException(stage, safeDetail, exception);
+        }
         finally
         {
             if (File.Exists(stagingPath))
                 File.Delete(stagingPath);
-        }
-    }
-
-    private async Task<bool> TryCleanupRemoteTouchTraceAsync(
-        string serial, string configPath, string tracePath)
-    {
-        try
-        {
-            var state = await adb.RunAsync(
-                ["-s", serial, "shell", "/system/bin/perfetto", "--query"],
-                CancellationToken.None, 65_536, 10);
-            var sessionMatch = Regex.Match(
-                state.Text, @"(?m)^\s*Tracing sessions:\s*(?<count>\d+)\b", RegexOptions.CultureInvariant);
-            if (!sessionMatch.Success || !int.TryParse(sessionMatch.Groups["count"].Value, out var activeSessions) || activeSessions != 0)
-                return false;
-
-            await adb.RunAsync(
-                ["-s", serial, "shell", "rm", "-f", configPath, tracePath],
-                CancellationToken.None, 4096, 10);
-            await adb.RunAsync(
-                ["-s", serial, "shell", "test", "!", "-e", configPath],
-                CancellationToken.None, 4096, 10);
-            await adb.RunAsync(
-                ["-s", serial, "shell", "test", "!", "-e", tracePath],
-                CancellationToken.None, 4096, 10);
-            return true;
-        }
-        catch (Exception exception) when (exception is InvalidOperationException or TimeoutException)
-        {
-            return false;
         }
     }
 

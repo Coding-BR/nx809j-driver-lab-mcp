@@ -3,6 +3,12 @@ using System.Text;
 
 public sealed record AdbCommandOutput(string Text, bool Truncated, int ExitCode);
 
+public sealed class AdbCommandFailedException(int exitCode, string detail)
+    : InvalidOperationException($"adb terminou com código {exitCode}: {detail}")
+{
+    public int ExitCode { get; } = exitCode;
+}
+
 public sealed class AdbClient
 {
     private readonly string _adbPath = Environment.GetEnvironmentVariable("ADB_PATH") ?? "adb";
@@ -67,7 +73,7 @@ public sealed class AdbClient
         if (process.ExitCode != 0)
         {
             var detail = string.IsNullOrWhiteSpace(stderr.Text) ? "sem detalhes" : stderr.Text.Trim();
-            throw new InvalidOperationException($"adb terminou com código {process.ExitCode}: {detail}");
+            throw new AdbCommandFailedException(process.ExitCode, detail);
         }
         if (truncated)
             throw new InvalidOperationException($"A saída binária excedeu o limite de {maximumOutputBytes} bytes.");
@@ -127,7 +133,7 @@ public sealed class AdbClient
         if (process.ExitCode != 0)
         {
             var detail = string.IsNullOrWhiteSpace(stderr.Text) ? "sem detalhes" : stderr.Text.Trim();
-            throw new InvalidOperationException($"adb terminou com código {process.ExitCode}: {detail}");
+            throw new AdbCommandFailedException(process.ExitCode, detail);
         }
         if (truncated)
             throw new InvalidOperationException($"A saída binária excedeu o limite de {maximumOutputBytes} bytes.");
@@ -188,7 +194,7 @@ public sealed class AdbClient
         if (process.ExitCode != 0)
         {
             var detail = string.IsNullOrWhiteSpace(stderr.Text) ? output : stderr.Text.Trim();
-            throw new InvalidOperationException($"adb terminou com código {process.ExitCode}: {detail}");
+            throw new AdbCommandFailedException(process.ExitCode, detail);
         }
 
         return new AdbCommandOutput(output, stdout.Truncated, process.ExitCode);
