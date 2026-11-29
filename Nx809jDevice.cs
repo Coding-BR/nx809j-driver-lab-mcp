@@ -87,6 +87,17 @@ public sealed class PerfettoSessionBusyException() : InvalidOperationException(
 {
 }
 
+public sealed class TouchTraceStageException(
+    string stage,
+    string detail,
+    bool timedOut,
+    Exception innerException) : Exception(detail, innerException)
+{
+    public string Stage { get; } = stage;
+    public bool TimedOut { get; } = timedOut;
+    public bool? RemoteTemporaryFilesCleaned { get; internal set; }
+}
+
 public sealed class Nx809jDevice(AdbClient adb)
 {
     private static readonly Regex PersistentOrDestructive = new(
@@ -411,20 +422,25 @@ public sealed class Nx809jDevice(AdbClient adb)
         var remoteFilesMayExist = false;
         var remoteCleanupAttempted = false;
         var remoteTemporaryFilesCleaned = false;
+        var stage = "write_local_config";
+        TouchTraceStageException? stageFailure = null;
 
         try
         {
             await File.WriteAllTextAsync(configPath, config.ToString(), new UTF8Encoding(false), cancellationToken);
             remoteFilesMayExist = true;
+            stage = "push_config";
             await adb.RunAsync(
                 ["-s", device.Serial, "push", configPath, remoteConfigPath], cancellationToken, 4096, 15);
 
+            stage = "run_perfetto";
             await adb.RunAsync(
                 ["-s", device.Serial, "shell", "-T", "/system/bin/timeout", "-k",
                  $"{TouchTraceRemoteKillGraceSeconds}s", $"{TouchTraceRemoteTimeoutSeconds}s",
                  "/system/bin/perfetto", "--txt", "-c", remoteConfigPath, "-o", remoteTracePath],
                 cancellationToken, 4096, TouchTraceAdbTimeoutSeconds);
 
+            stage = "stat_trace";
             var sizeResult = await adb.RunAsync(
                 ["-s", device.Serial, "shell", "stat", "-c", "%s", remoteTracePath],
                 cancellationToken, 4096, 10);
@@ -433,12 +449,19 @@ public sealed class Nx809jDevice(AdbClient adb)
             if (traceFileSize > TouchTraceMaximumOutputBytes)
                 throw new InvalidOperationException($"O trace no aparelho excedeu o limite de {TouchTraceMaximumOutputBytes} bytes; a cópia foi recusada.");
 
+            stage = "pull_trace";
             await adb.RunAsync(
                 ["-s", device.Serial, "pull", remoteTracePath, stagingPath],
                 cancellationToken, 4096, TouchTraceAdbTimeoutSeconds);
             traceBytes = await File.ReadAllBytesAsync(stagingPath, cancellationToken);
             if (traceBytes.LongLength != traceFileSize || traceBytes.Length < 32)
                 throw new InvalidOperationException("O tamanho do trace recebido não corresponde ao arquivo temporário no aparelho.");
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or TimeoutException or IOException)
+        {
+            var safeDetail = exception.Message.Replace(device.Serial, "[serial]", StringComparison.OrdinalIgnoreCase);
+            stageFailure = new TouchTraceStageException(stage, safeDetail, exception is TimeoutException, exception);
+            throw stageFailure;
         }
         finally
         {
@@ -448,6 +471,8 @@ public sealed class Nx809jDevice(AdbClient adb)
                 remoteTemporaryFilesCleaned = await TryCleanupRemoteTouchTraceAsync(
                     device.Serial, remoteConfigPath, remoteTracePath);
             }
+            if (stageFailure is not null && remoteFilesMayExist)
+                stageFailure.RemoteTemporaryFilesCleaned = remoteTemporaryFilesCleaned;
             if (File.Exists(configPath))
                 File.Delete(configPath);
             if (File.Exists(stagingPath))

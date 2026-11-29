@@ -53,10 +53,22 @@ public sealed class Nx809jMcpTools(Nx809jDevice device, HubPublisher hub)
         {
             return new TouchSpiTraceOutcome("unsupported", "trace_source_unavailable", exception.Message, null);
         }
+        catch (TouchTraceStageException exception)
+        {
+            var failureCode = exception.TimedOut ? "host_timeout" : $"{exception.Stage}_failed";
+            var cleanup = exception.RemoteTemporaryFilesCleaned switch
+            {
+                true => " Temporários remotos removidos.",
+                false => " Não confirmei a limpeza dos temporários remotos; consulte a prontidão antes de prosseguir.",
+                _ => string.Empty
+            };
+            return new TouchSpiTraceOutcome("failed", failureCode,
+                $"Etapa {exception.Stage}: {exception.Message}{cleanup}", null);
+        }
         catch (TimeoutException)
         {
             return new TouchSpiTraceOutcome("failed", "host_timeout",
-                "ADB não retornou dentro do limite local; o watchdog no aparelho limita o comando Perfetto.", null);
+                "ADB excedeu o limite local durante uma checagem; o estado do Perfetto precisa ser consultado antes de nova tentativa.", null);
         }
         catch (InvalidOperationException exception) when (exception.Message.Contains("código 124", StringComparison.OrdinalIgnoreCase))
         {
