@@ -26,11 +26,49 @@ public sealed class Nx809jMcpTools(Nx809jDevice device, HubPublisher hub)
         device.CollectKheadersModuleAsync(cancellationToken);
 
     [McpServerTool(Name = "capture_nx809j_touch_spi_trace", UseStructuredContent = true),
-     Description("Captura uma única trace Perfetto de 8 segundos, limitada a 4 MiB, com tracepoints SPI/IRQ fixos. Só invoque depois de consentimento específico e atual do usuário e quando ele disser que está pronto para tocar uma vez na tela. Exige ROM userdebug; verifica suporte antes de iniciar; não altera tracefs, não carrega módulos e salva o trace apenas localmente, sem publicar no Hub. O resultado mostra eventos SPI/IRQ, não um grafo de chamadas C nem valida um candidato.")]
-    public Task<TouchSpiTraceResult> CaptureTouchSpiTrace(
+     Description("Retorna status estruturado para uma captura Perfetto de 8 segundos, limitada a 4 MiB, com eventos SPI/IRQ fixos. Só invoque após consentimento atual e prontidão para um toque. Exige ROM userdebug; recusa uma sessão Perfetto já ativa; o processo no aparelho tem timeout e encerramento forçado de segurança. Não altera tracefs nem carrega módulos; salva localmente e não publica no Hub. O trace não é um grafo de chamadas C nem valida um candidato.")]
+    public async Task<TouchSpiTraceOutcome> CaptureTouchSpiTrace(
         [Description("Confirme true somente após o usuário autorizar esta coleta limitada e informar que está pronto para o toque físico.")] bool consentToOneBoundedCapture,
-        CancellationToken cancellationToken = default) =>
-        device.CollectTouchSpiTraceAsync(consentToOneBoundedCapture, cancellationToken);
+        CancellationToken cancellationToken = default)
+    {
+        if (!consentToOneBoundedCapture)
+            return new TouchSpiTraceOutcome("denied", "consent_required",
+                "A captura exige consentimento atual para uma única coleta de 8 segundos.", null);
+
+        try
+        {
+            var capture = await device.CollectTouchSpiTraceAsync(true, cancellationToken);
+            return new TouchSpiTraceOutcome("captured", null, null, capture);
+        }
+        catch (PerfettoSessionBusyException exception)
+        {
+            return new TouchSpiTraceOutcome("busy", "perfetto_session_active", exception.Message, null);
+        }
+        catch (NotSupportedException exception)
+        {
+            return new TouchSpiTraceOutcome("unsupported", "trace_source_unavailable", exception.Message, null);
+        }
+        catch (TimeoutException)
+        {
+            return new TouchSpiTraceOutcome("failed", "host_timeout",
+                "ADB não retornou dentro do limite local; o watchdog no aparelho limita o comando Perfetto.", null);
+        }
+        catch (InvalidOperationException exception) when (exception.Message.Contains("código 124", StringComparison.OrdinalIgnoreCase))
+        {
+            return new TouchSpiTraceOutcome("failed", "device_timeout",
+                "O watchdog do aparelho encerrou o comando Perfetto ao atingir o limite de segurança; nenhum trace válido foi salvo.", null);
+        }
+        catch (InvalidOperationException)
+        {
+            return new TouchSpiTraceOutcome("failed", "capture_failed",
+                "ADB ou Perfetto rejeitou a captura. Nenhuma repetição automática foi feita; verifique o estado do aparelho antes de tentar novamente.", null);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            return new TouchSpiTraceOutcome("failed", "unexpected_error",
+                $"Falha local {exception.GetType().Name}; nenhuma repetição automática foi feita.", null);
+        }
+    }
 
     [McpServerTool(Name = "get_nx809j_hub_status", UseStructuredContent = true),
      Description("Consulta o MCP remoto do Hub pelo endpoint HTTPS. A presença assinada deste cliente é registrada ao iniciar o servidor e não representa contribuição técnica.")]

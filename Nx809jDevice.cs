@@ -61,6 +61,17 @@ public sealed record TouchSpiTraceResult(
     DateTimeOffset CollectedAt,
     string InterpretationLimitations);
 
+public sealed record TouchSpiTraceOutcome(
+    string Status,
+    string? FailureCode,
+    string? Message,
+    TouchSpiTraceResult? Capture);
+
+public sealed class PerfettoSessionBusyException() : InvalidOperationException(
+    "Perfetto já tem uma sessão ativa; nenhuma nova captura foi iniciada.")
+{
+}
+
 public sealed class Nx809jDevice(AdbClient adb)
 {
     private static readonly Regex PersistentOrDestructive = new(
@@ -85,6 +96,9 @@ public sealed class Nx809jDevice(AdbClient adb)
 
     private const int TouchTraceDurationMilliseconds = 8_000;
     private const int TouchTraceMaximumOutputBytes = 4 * 1024 * 1024;
+    private const int TouchTraceRemoteTimeoutSeconds = 18;
+    private const int TouchTraceRemoteKillGraceSeconds = 2;
+    private const int TouchTraceAdbTimeoutSeconds = 25;
 
     public async Task<Nx809jDeviceStatus> GetStatusAsync(CancellationToken cancellationToken)
     {
@@ -218,6 +232,26 @@ public sealed class Nx809jDevice(AdbClient adb)
             throw new NotSupportedException("/system/bin/perfetto não está disponível; a coleta parou sem tocar no tracefs.", ex);
         }
 
+        try
+        {
+            await adb.RunAsync(
+                ["-s", device.Serial, "shell", "test", "-x", "/system/bin/timeout"], cancellationToken, 4096, 10);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new NotSupportedException("/system/bin/timeout não está disponível para limitar o processo Perfetto no aparelho.", ex);
+        }
+
+        var perfettoState = await adb.RunAsync(
+            ["-s", device.Serial, "shell", "/system/bin/perfetto", "--query"], cancellationToken, 65_536, 10);
+        var activeSessionMatch = Regex.Match(
+            perfettoState.Text, @"(?m)^\s*Tracing sessions:\s*(?<count>\d+)\b",
+            RegexOptions.CultureInvariant);
+        if (!activeSessionMatch.Success || !int.TryParse(activeSessionMatch.Groups["count"].Value, out var activeSessions))
+            throw new NotSupportedException("Perfetto não retornou a contagem de sessões; a coleta parou sem iniciar um trace.");
+        if (activeSessions > 0)
+            throw new PerfettoSessionBusyException();
+
         foreach (var traceEvent in TouchTraceEvents)
         {
             var traceEventIdPath = $"/sys/kernel/tracing/events/{traceEvent.Group}/{traceEvent.Name}/id";
@@ -237,6 +271,7 @@ public sealed class Nx809jDevice(AdbClient adb)
 
         var config = new StringBuilder()
             .Append("duration_ms: ").Append(TouchTraceDurationMilliseconds).AppendLine()
+            .AppendLine("unique_session_name: \"nx809j-touch-spi\"")
             .AppendLine("buffers { size_kb: 2048 fill_policy: DISCARD }")
             .AppendLine("data_sources { config { name: \"linux.ftrace\" ftrace_config {");
         foreach (var traceEvent in TouchTraceEvents)
@@ -244,9 +279,11 @@ public sealed class Nx809jDevice(AdbClient adb)
         config.AppendLine("} } }");
 
         var traceBytes = await adb.RunBinaryWithInputAsync(
-            ["-s", device.Serial, "exec-out", "/system/bin/perfetto", "--txt", "-c", "-", "-o", "-"],
+            ["-s", device.Serial, "exec-out", "/system/bin/timeout", "-k",
+             $"{TouchTraceRemoteKillGraceSeconds}s", $"{TouchTraceRemoteTimeoutSeconds}s",
+             "/system/bin/perfetto", "--txt", "-c", "-", "-o", "-"],
             Encoding.UTF8.GetBytes(config.ToString()), cancellationToken,
-            TouchTraceMaximumOutputBytes, 45);
+            TouchTraceMaximumOutputBytes, TouchTraceAdbTimeoutSeconds);
         if (traceBytes.Length < 32)
             throw new InvalidOperationException("Perfetto encerrou sem produzir um trace válido; nenhum arquivo de evidência foi gravado.");
 
