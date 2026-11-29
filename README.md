@@ -63,3 +63,13 @@ The MCP uses the official .NET MCP SDK over Streamable HTTP to call the Hub. See
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+## Read-only kernel configuration
+
+If the running kernel exposes /proc/config.gz, the root-command allowlist permits a read-only zcat query for selected build flags:
+
+~~~powershell
+zcat /proc/config.gz | grep -E '^(CONFIG_MODVERSIONS|CONFIG_EXTENDED_MODVERSIONS|CONFIG_MODULE_REL_CRCS|CONFIG_IKCONFIG_PROC|CONFIG_LTO_CLANG|CONFIG_CFI_CLANG)='
+~~~
+
+This reports configuration flags only. It does not provide Module.symvers or prove that a candidate matches the running kernel ABI.

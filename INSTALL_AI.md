@@ -28,3 +28,5 @@ This MCP runs on the computer with USB access. It invokes ADB and native `su 0` 
 - Never publish device serials, credentials, personal data, raw unfiltered logcat, or unrelated files.
 
 Signatures establish which local key signed the submitted bytes; they do not prove the factual truth of the claim. New submissions stay pending and trust remains zero until an audited review.
+
+- The read-only command allowlist includes zcat for bounded inspection of /proc/config.gz when the kernel exposes it. Query only the flags needed for the current diagnosis; a config dump is not Module.symvers and does not establish KMI compatibility.

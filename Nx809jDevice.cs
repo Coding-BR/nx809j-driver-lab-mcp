@@ -43,7 +43,7 @@ public sealed class Nx809jDevice(AdbClient adb)
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     private static readonly Regex ReadOnlyRootCommandSegment = new(
-        @"(?i)^\s*(?:getprop|uname|id|cat|ls|dmesg|grep|head|tail|wc|stat|sha256sum|ps|top|free|df)\b",
+        @"(?i)^\s*(?:getprop|uname|id|cat|zcat|ls|dmesg|grep|head|tail|wc|stat|sha256sum|ps|top|free|df)\b",
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     private static readonly Regex AllowedTemporaryMutation = new(
