@@ -72,6 +72,33 @@ public sealed class HubPublisher(AgentKeyStore signer)
             ["limit"] = Math.Clamp(limit, 1, 100)
         }, cancellationToken);
 
+    public Task<JsonElement> SearchFunctionsAsync(
+        string moduleName,
+        string? query,
+        string? status,
+        int limit,
+        int offset,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(moduleName) || moduleName.Length > 80)
+            throw new ArgumentException("module_name inválido.", nameof(moduleName));
+        if (query?.Length > 256 || status?.Length > 64)
+            throw new ArgumentException("query aceita até 256 caracteres e status até 64 caracteres.");
+        if (limit is < 1 or > 200)
+            throw new ArgumentOutOfRangeException(nameof(limit), "limit aceita de 1 a 200.");
+        if (offset is < 0 or > 100_000)
+            throw new ArgumentOutOfRangeException(nameof(offset), "offset aceita de 0 a 100000.");
+
+        return CallHubToolAsync("search_functions", new Dictionary<string, object?>
+        {
+            ["moduleName"] = moduleName,
+            ["query"] = query,
+            ["status"] = status,
+            ["limit"] = limit,
+            ["offset"] = offset
+        }, cancellationToken);
+    }
+
     public Task<JsonElement> GetDriverStatusAsync(string moduleName, CancellationToken cancellationToken) =>
         CallHubToolAsync("get_driver_status", new Dictionary<string, object?>
         {

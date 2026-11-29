@@ -57,6 +57,17 @@ public sealed class Nx809jMcpTools(Nx809jDevice device, HubPublisher hub)
         CancellationToken cancellationToken = default) =>
         hub.SearchDriversAsync(query, limit, cancellationToken);
 
+    [McpServerTool(Name = "search_nx809j_functions", UseStructuredContent = true),
+     Description("Busca somente leitura no mapa canônico do Hub e retorna chaves exatas de função, nomes e estados; use antes de consultar ou publicar evidência ligada a uma função.")]
+    public Task<JsonElement> SearchFunctions(
+        [Description("Nome exato do módulo, por exemplo zte_tpd.")] string moduleName,
+        [Description("Filtro opcional de nome, endereço ou símbolo.")] string? query = null,
+        [Description("Filtro opcional pelo estado registrado no mapa.")] string? status = null,
+        [Description("Máximo entre 1 e 200.")] int limit = 50,
+        [Description("Quantidade de registros a pular; use para paginar.")] int offset = 0,
+        CancellationToken cancellationToken = default) =>
+        hub.SearchFunctionsAsync(moduleName, query, status, limit, offset, cancellationToken);
+
     [McpServerTool(Name = "get_nx809j_driver_status", UseStructuredContent = true),
      Description("Obtém do Hub remoto os hashes stock/candidato e o estado de um módulo.")]
     public Task<JsonElement> GetDriverStatus(

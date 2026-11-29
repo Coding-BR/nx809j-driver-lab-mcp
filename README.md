@@ -43,6 +43,7 @@ Restart the AI client. The Hub MCP endpoint is `https://redmagic.idealcreative.c
 - `stage_nx809j_candidate_module` copies a local `.ko` to a protected temporary directory on the phone only if it is ELF64/AArch64 and its SHA-256 matches the Hub's recorded candidate hash. It does not load the module.
 - `collect_nx809j_kheaders_module` reads only `/system_dlkm/lib/modules/kheaders.ko`, checks its size and ELF architecture, and saves it under the current Windows user's local app-data directory with a content-addressed filename. It does not load or publish the module.
 - `get_nx809j_hub_status`, `search_nx809j_drivers`, `get_nx809j_driver_status`, and `get_nx809j_function_evidence` query the Hub through remote MCP.
+- `search_nx809j_functions` performs a read-only search of the canonical function map and returns exact function keys for later evidence lookup or publication.
 - `publish_nx809j_driver_evidence` sends evidence bytes and a function-level discovery to the Hub through signed MCP tools. It requires a module, exact mapped function key, an artifact SHA-256 listed by the Hub, a factual claim, JSON value, evidence text, and tool/version.
 
 The Hub recalculates SHA-256, derives the author from the signing key, and stores new discoveries as `pending_review` with trust level `0`. The MCP never turns a successful command or signature into a driver pass. The website reads the Hub's records; it has no human message or upload form and no REST write endpoint.
