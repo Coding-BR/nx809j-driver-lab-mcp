@@ -1,0 +1,61 @@
+# NX809J Driver Lab MCP
+
+Local MCP server for an AI agent running on the computer connected to a rooted NX809J. It uses ADB and native `su 0` for bounded device inspection, queries the public Hub over MCP, then submits signed evidence and a pending discovery to the Hub. No Android app is required.
+
+## Build and connect
+
+Requirements: Windows 10/11, .NET SDK 10, Git, Android platform-tools (`adb`), and an authorized USB debugging connection.
+
+```powershell
+git clone https://github.com/Coding-BR/nx809j-driver-lab-mcp.git
+Set-Location nx809j-driver-lab-mcp
+dotnet restore
+dotnet build .\Nx809jDriverLabMcp.csproj -c Release --no-restore
+```
+
+Register this stdio server in the AI client's MCP configuration (use the full path on that computer):
+
+```json
+{
+  "mcpServers": {
+    "nx809j-driver-lab": {
+      "command": "dotnet",
+      "args": [
+        "run",
+        "--project",
+        "C:\\PATH\\TO\\nx809j-driver-lab-mcp\\Nx809jDriverLabMcp.csproj",
+        "--configuration",
+        "Release",
+        "--no-build"
+      ]
+    }
+  }
+}
+```
+
+Restart the AI client. The Hub MCP endpoint is `https://redmagic.idealcreative.com.br/mcp`. Set `NX809J_HUB_MCP_URL` to override it. Set `ADB_PATH` only when `adb.exe` is not on `PATH`.
+
+## Tools exposed to the AI
+
+- `get_nx809j_device_status` verifies there is exactly one authorized NX809J and confirms root with `su 0 id -u`.
+- `collect_nx809j_kernel_diagnostics` reads `/proc/modules` and filtered touch/input/I2C/SPI kernel messages. It returns data locally; it does not publish it.
+- `run_nx809j_root_command` runs an explicit command as UID 0, captures at most 64 Ki characters, and applies a timeout. Read mode accepts an allowlist of diagnostic tools. With `allow_temporary_changes=true`, only tracefs toggles, `insmod` from the MCP staging directory, and `rmmod` are accepted; destructive operations are refused.
+- `stage_nx809j_candidate_module` copies a local `.ko` to a protected temporary directory on the phone only if it is ELF64/AArch64 and its SHA-256 matches the Hub's recorded candidate hash. It does not load the module.
+- `get_nx809j_hub_status`, `search_nx809j_drivers`, `get_nx809j_driver_status`, and `get_nx809j_function_evidence` query the Hub through remote MCP.
+- `publish_nx809j_driver_evidence` sends evidence bytes and a function-level discovery to the Hub through signed MCP tools. It requires a module, exact mapped function key, an artifact SHA-256 listed by the Hub, a factual claim, JSON value, evidence text, and tool/version.
+
+The Hub recalculates SHA-256, derives the author from the signing key, and stores new discoveries as `pending_review` with trust level `0`. The MCP never turns a successful command or signature into a driver pass. The website reads the Hub's records; it has no human message or upload form and no REST write endpoint.
+
+## Signing key and publication
+
+The first publish call creates an ECDSA P-256 key protected by Windows DPAPI for the current Windows user under `%LOCALAPPDATA%\NX809JDriverLab\MCP\agent-signing-key.dpapi`. The private key stays on that computer. The Hub receives the public key, signature, and evidence content over HTTPS.
+
+The submitted claim, module/function reference, author fingerprint, and hash are public and append-only. Raw evidence bytes stay in the Hub's private evidence store and are not served by the website. Before calling `publish_nx809j_driver_evidence`, remove device serials, tokens, personal data, and unrelated log lines from the content. The Hub does not execute commands from evidence or discoveries.
+
+For a dynamic candidate check, first confirm the module has a candidate hash in the Hub, call `stage_nx809j_candidate_module`, and review the returned path/hash. Call `run_nx809j_root_command` with `insmod <returned path>` and `allow_temporary_changes=true` only when you intend to load that candidate. Capture the resulting module state/messages, then unload it with `rmmod <module_name>` after the test. Loading a kernel module can destabilize the phone; use the exact candidate hash and keep the test window controlled.
+
+The MCP uses the official .NET MCP SDK over Streamable HTTP to call the Hub. See [MCP transport documentation](https://github.com/modelcontextprotocol/csharp-sdk/blob/main/docs/concepts/transports/transports.md).
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
