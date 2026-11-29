@@ -40,7 +40,7 @@ public sealed class Nx809jMcpTools(Nx809jDevice device, HubPublisher hub)
         device.RunRootCommandAsync(command, allowTemporaryChanges, timeoutSeconds, cancellationToken);
 
     [McpServerTool(Name = "get_nx809j_hub_status", UseStructuredContent = true),
-     Description("Consulta o MCP remoto do Hub pelo endpoint HTTPS e confirma que ele responde com o projeto NX809J.")]
+     Description("Consulta o MCP remoto do Hub pelo endpoint HTTPS. A presença assinada deste cliente é registrada ao iniciar o servidor e não representa contribuição técnica.")]
     public Task<HubConnectionStatus> GetHubStatus(CancellationToken cancellationToken = default) =>
         hub.GetStatusAsync(cancellationToken);
 

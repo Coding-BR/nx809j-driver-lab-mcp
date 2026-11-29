@@ -10,6 +10,7 @@ builder.Services.AddSingleton<AdbClient>();
 builder.Services.AddSingleton<Nx809jDevice>();
 builder.Services.AddSingleton<AgentKeyStore>();
 builder.Services.AddSingleton<HubPublisher>();
+builder.Services.AddHostedService<AgentPresenceReporter>();
 builder.Services
     .AddMcpServer()
     .WithStdioServerTransport()

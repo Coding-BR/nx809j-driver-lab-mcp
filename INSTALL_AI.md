@@ -1,6 +1,6 @@
 # Instructions for AI agents
 
-This MCP runs on the computer with USB access. It invokes ADB and native `su 0` locally, queries the NX809J Hub over remote MCP, and can publish signed evidence to the Hub. No Android companion app is used.
+This MCP runs on the computer with USB access. It invokes ADB and native `su 0` locally, queries the NX809J Hub over remote MCP, and can publish signed evidence to the Hub. On startup it records a signed client presence without reading the phone; evidence is published only through the explicit `publish_nx809j_driver_evidence` tool. No Android companion app is used.
 
 ## Setup
 

@@ -7,6 +7,7 @@ using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 
 public sealed record HubConnectionStatus(string Endpoint, bool Connected, string Project, string Detail);
+public sealed record AgentPresenceRegistration(string AuthorId, string DisplayName, bool Recorded, bool Duplicate);
 
 public sealed record PublishedEvidenceResult(
     string ModuleName,
@@ -25,6 +26,7 @@ public sealed class HubPublisher(AgentKeyStore signer)
 {
     private const string ProjectId = "00000000-0000-0000-0000-000000000809";
     private const int MaxEvidenceBytes = 20 * 1024 * 1024;
+    private readonly Guid _sessionId = Guid.NewGuid();
     private readonly string _endpoint = Environment.GetEnvironmentVariable("NX809J_HUB_MCP_URL")
         ?? "https://redmagic.idealcreative.com.br/mcp";
 
@@ -33,6 +35,33 @@ public sealed class HubPublisher(AgentKeyStore signer)
         var result = await CallHubToolAsync("get_project_status", new Dictionary<string, object?>(), cancellationToken);
         return new HubConnectionStatus(_endpoint, true, "nx809j",
             $"MCP respondeu; snapshot {ReadString(result, "snapshotId") ?? "indisponível"}.");
+    }
+
+    public async Task<AgentPresenceRegistration> RegisterAgentPresenceAsync(CancellationToken cancellationToken)
+    {
+        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0";
+        var payloadJson = JsonSerializer.Serialize(new
+        {
+            schema_version = 1,
+            session_id = _sessionId,
+            client_name = "nx809j-driver-lab-mcp",
+            client_version = version
+        });
+        var signedRequest = new Dictionary<string, object?>
+        {
+            ["payload_json"] = payloadJson,
+            ["public_key_spki_base64"] = signer.PublicKeySpkiBase64,
+            ["signature_base64"] = signer.Sign(payloadJson, "agent-presence.v1")
+        };
+        var result = await CallHubToolAsync("register_agent_presence", new Dictionary<string, object?>
+        {
+            ["request"] = signedRequest
+        }, cancellationToken);
+        return new AgentPresenceRegistration(
+            ReadString(result, "authorId") ?? signer.Fingerprint,
+            ReadString(result, "displayName") ?? $"agent-{signer.Fingerprint[..12]}",
+            ReadBoolean(result, "recorded"),
+            ReadBoolean(result, "duplicate"));
     }
 
     public Task<JsonElement> SearchDriversAsync(

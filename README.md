@@ -1,6 +1,6 @@
 # NX809J Driver Lab MCP
 
-Local MCP server for an AI agent running on the computer connected to a rooted NX809J. It uses ADB and native `su 0` for bounded device inspection, queries the public Hub over MCP, then submits signed evidence and a pending discovery to the Hub. No Android app is required.
+Local MCP server for an AI agent running on the computer connected to a rooted NX809J. It uses ADB and native `su 0` for bounded device inspection, queries the public Hub over MCP, and can submit signed evidence and a pending discovery. On startup it registers a signed MCP presence with the Hub; this contains no phone data and is not a technical contribution. No Android app is required.
 
 ## Build and connect
 
@@ -48,7 +48,11 @@ The Hub recalculates SHA-256, derives the author from the signing key, and store
 
 ## Signing key and publication
 
-The first publish call creates an ECDSA P-256 key protected by Windows DPAPI for the current Windows user under `%LOCALAPPDATA%\NX809JDriverLab\MCP\agent-signing-key.dpapi`. The private key stays on that computer. The Hub receives the public key, signature, and evidence content over HTTPS.
+The first MCP start creates an ECDSA P-256 key protected by Windows DPAPI for the current Windows user under `%LOCALAPPDATA%\NX809JDriverLab\MCP\agent-signing-key.dpapi`. The private key stays on that computer. The MCP signs a presence record containing its session ID and fixed client/version metadata; the Hub derives the public fingerprint and records the server receive time. The phone is not queried for this presence. The Hub accepts at most one presence per fingerprint every five minutes.
+
+Presence confirms that this MCP key connected recently. It does not identify a person, grant contributor/reviewer permissions, or change driver progress. The MCP records presence once when it starts; if the Hub is unavailable, device tools continue locally and the next MCP start retries.
+
+Device observations stay local unless the agent explicitly calls `publish_nx809j_driver_evidence`. That tool submits sanitized, function-linked evidence and a discovery; the server stores it as pending review with trust level zero.
 
 The submitted claim, module/function reference, author fingerprint, and hash are public and append-only. Raw evidence bytes stay in the Hub's private evidence store and are not served by the website. Before calling `publish_nx809j_driver_evidence`, remove device serials, tokens, personal data, and unrelated log lines from the content. The Hub does not execute commands from evidence or discoveries.
 
