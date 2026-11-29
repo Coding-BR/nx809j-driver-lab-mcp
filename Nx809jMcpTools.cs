@@ -15,34 +15,17 @@ public sealed class Nx809jMcpTools(Nx809jDevice device, HubPublisher hub)
     public Task<KernelDiagnostics> CollectKernelDiagnostics(CancellationToken cancellationToken = default) =>
         device.CollectKernelDiagnosticsAsync(cancellationToken);
 
-    [McpServerTool(Name = "stage_nx809j_candidate_module", UseStructuredContent = true),
-     Description("Copia um módulo .ko local para /data/local/tmp/nx809j-driver-lab somente se for ELF64 AArch64 e seu SHA-256 corresponder exatamente ao candidate_sha256 do Hub para o módulo. Confirma o hash remoto e define permissões restritas; não executa insmod.")]
-    public async Task<StagedKernelModule> StageCandidateModule(
-        [Description("Nome exato do módulo no inventário do Hub.")] string moduleName,
-        [Description("Caminho absoluto do .ko no computador conectado ao ADB.")] string localPath,
-        CancellationToken cancellationToken = default)
-    {
-        var driver = await hub.GetDriverStatusAsync(moduleName, cancellationToken);
-        if (!driver.TryGetProperty("candidateSha256", out var candidateHashElement) ||
-            candidateHashElement.ValueKind != JsonValueKind.String ||
-            string.IsNullOrWhiteSpace(candidateHashElement.GetString()))
-            throw new InvalidOperationException("O Hub não declara candidate_sha256 para esse módulo. O MCP só stageia candidatos registrados.");
-        return await device.StageCandidateModuleAsync(moduleName, localPath, candidateHashElement.GetString()!, cancellationToken);
-    }
-
-    [McpServerTool(Name = "run_nx809j_root_command", UseStructuredContent = true),
-     Description("Executa o comando informado com su 0 no único NX809J autorizado. Saída limitada a 64 Ki caracteres e timeout máximo 120 s. Recusa comandos de apagar dados, reiniciar, gravar partições ou mudar política de segurança. Comandos de escrita exigem allow_temporary_changes=true. Use apenas ações necessárias ao teste; chamadas não enviam a saída ao Hub.")]
-    public Task<RootCommandResult> RunRootCommand(
-        [Description("Comando shell a executar no NX809J como root. A entrada é local ao MCP; o Hub não envia comandos ao telefone.")] string command,
-        [Description("Defina true somente para uma alteração temporária necessária a um teste autorizado. Ação persistente/destrutiva continua bloqueada.")] bool allowTemporaryChanges = false,
-        [Description("Timeout em segundos, de 1 a 120.")] int timeoutSeconds = 30,
-        CancellationToken cancellationToken = default) =>
-        device.RunRootCommandAsync(command, allowTemporaryChanges, timeoutSeconds, cancellationToken);
-
     [McpServerTool(Name = "collect_nx809j_kheaders_module", UseStructuredContent = true),
      Description("Copia somente o arquivo fixo /system_dlkm/lib/modules/kheaders.ko do NX809J para armazenamento local, depois de validar UID 0, tamanho máximo de 20 MiB e ELF64/AArch64. Retorna caminho local e SHA-256. É uma leitura: não carrega o módulo nem envia o arquivo ao Hub.")]
     public Task<CollectedDeviceArtifact> CollectKheadersModule(CancellationToken cancellationToken = default) =>
         device.CollectKheadersModuleAsync(cancellationToken);
+
+    [McpServerTool(Name = "capture_nx809j_touch_spi_trace", UseStructuredContent = true),
+     Description("Captura uma única trace Perfetto de 8 segundos, limitada a 4 MiB, com tracepoints SPI/IRQ fixos. Só invoque depois de consentimento específico e atual do usuário e quando ele disser que está pronto para tocar uma vez na tela. Exige ROM userdebug; verifica suporte antes de iniciar; não altera tracefs, não carrega módulos e salva o trace apenas localmente, sem publicar no Hub. O resultado mostra eventos SPI/IRQ, não um grafo de chamadas C nem valida um candidato.")]
+    public Task<TouchSpiTraceResult> CaptureTouchSpiTrace(
+        [Description("Confirme true somente após o usuário autorizar esta coleta limitada e informar que está pronto para o toque físico.")] bool consentToOneBoundedCapture,
+        CancellationToken cancellationToken = default) =>
+        device.CollectTouchSpiTraceAsync(consentToOneBoundedCapture, cancellationToken);
 
     [McpServerTool(Name = "get_nx809j_hub_status", UseStructuredContent = true),
      Description("Consulta o MCP remoto do Hub pelo endpoint HTTPS. A presença assinada deste cliente é registrada ao iniciar o servidor e não representa contribuição técnica.")]

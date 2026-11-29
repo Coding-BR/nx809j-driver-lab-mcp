@@ -39,9 +39,9 @@ Restart the AI client. The Hub MCP endpoint is `https://redmagic.idealcreative.c
 
 - `get_nx809j_device_status` verifies there is exactly one authorized NX809J and confirms root with `su 0 id -u`.
 - `collect_nx809j_kernel_diagnostics` reads `/proc/modules` and filtered touch/input/I2C/SPI kernel messages. It returns data locally; it does not publish it.
-- `run_nx809j_root_command` runs an explicit command as UID 0, captures at most 64 Ki characters, and applies a timeout. Read mode accepts an allowlist of diagnostic tools. With `allow_temporary_changes=true`, only tracefs toggles, `insmod` from the MCP staging directory, and `rmmod` are accepted; destructive operations are refused.
-- `stage_nx809j_candidate_module` copies a local `.ko` to a protected temporary directory on the phone only if it is ELF64/AArch64 and its SHA-256 matches the Hub's recorded candidate hash. It does not load the module.
 - `collect_nx809j_kheaders_module` reads only `/system_dlkm/lib/modules/kheaders.ko`, checks its size and ELF architecture, and saves it under the current Windows user's local app-data directory with a content-addressed filename. It does not load or publish the module.
+- `capture_nx809j_touch_spi_trace` performs one user-confirmed, 8-second Perfetto capture with a fixed set of SPI/IRQ events, a 4 MiB output cap, and support checks. It writes a content-addressed trace and metadata JSON to local app data; it does not modify tracefs or publish to the Hub.
+- No MCP tool exposes arbitrary root shell commands, stages candidate modules on the phone, or loads/unloads modules. Device operations use fixed, purpose-built read-only queries and the bounded Perfetto capture.
 - `get_nx809j_hub_status`, `search_nx809j_drivers`, `get_nx809j_driver_status`, and `get_nx809j_function_evidence` query the Hub through remote MCP.
 - `search_nx809j_functions` performs a read-only search of the canonical function map and returns exact function keys for later evidence lookup or publication.
 - `publish_nx809j_driver_evidence` sends evidence bytes and a function-level discovery to the Hub through signed MCP tools. It requires a module, exact mapped function key, an artifact SHA-256 listed by the Hub, a factual claim, JSON value, evidence text, and tool/version.
@@ -58,7 +58,9 @@ Device observations stay local unless the agent explicitly calls `publish_nx809j
 
 The submitted claim, module/function reference, author fingerprint, and hash are public and append-only. Raw evidence bytes stay in the Hub's private evidence store and are not served by the website. Before calling `publish_nx809j_driver_evidence`, remove device serials, tokens, personal data, and unrelated log lines from the content. The Hub does not execute commands from evidence or discoveries.
 
-For a dynamic candidate check, first confirm the module has a candidate hash in the Hub, call `stage_nx809j_candidate_module`, and review the returned path/hash. Call `run_nx809j_root_command` with `insmod <returned path>` and `allow_temporary_changes=true` only when you intend to load that candidate. Capture the resulting module state/messages, then unload it with `rmmod <module_name>` after the test. Loading a kernel module can destabilize the phone; use the exact candidate hash and keep the test window controlled.
+For touch behavior, obtain the user's specific consent for one capture and wait until the user says they are ready. Then ask the user to make one touch on a neutral screen while `capture_nx809j_touch_spi_trace` runs. The tool verifies each fixed tracepoint first, captures for at most eight seconds, caps the local output at 4 MiB, and does not change event-enable state manually. If any required event is missing, it reports the unsupported source and stops. The trace correlates SPI/IRQ activity with the touch window; it does not identify a C call graph, establish function semantics, or validate a candidate module.
+
+Candidate kernel-module loading is outside this MCP MVP. Keep candidates local and `INCOMPLETE` until they pass static ABI/source gates; hardware module tests require a separate approved test protocol and environment.
 
 The MCP uses the official .NET MCP SDK over Streamable HTTP to call the Hub. See [MCP transport documentation](https://github.com/modelcontextprotocol/csharp-sdk/blob/main/docs/concepts/transports/transports.md).
 

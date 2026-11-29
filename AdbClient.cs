@@ -7,6 +7,73 @@ public sealed class AdbClient
 {
     private readonly string _adbPath = Environment.GetEnvironmentVariable("ADB_PATH") ?? "adb";
 
+    public async Task<byte[]> RunBinaryWithInputAsync(
+        IEnumerable<string> arguments,
+        ReadOnlyMemory<byte> standardInput,
+        CancellationToken cancellationToken,
+        int maximumOutputBytes,
+        int timeoutSeconds = 90)
+    {
+        if (maximumOutputBytes is < 1 or > 20 * 1024 * 1024)
+            throw new ArgumentOutOfRangeException(nameof(maximumOutputBytes));
+        if (standardInput.Length > 1 * 1024 * 1024)
+            throw new ArgumentOutOfRangeException(nameof(standardInput));
+        if (timeoutSeconds is < 1 or > 300)
+            throw new ArgumentOutOfRangeException(nameof(timeoutSeconds));
+
+        var startInfo = new ProcessStartInfo(_adbPath)
+        {
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        foreach (var argument in arguments)
+            startInfo.ArgumentList.Add(argument);
+
+        using var process = new Process { StartInfo = startInfo };
+        try
+        {
+            if (!process.Start())
+                throw new InvalidOperationException("Não foi possível iniciar o Android Debug Bridge (adb).");
+        }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            throw new InvalidOperationException("adb não foi encontrado. Instale Android platform-tools, coloque adb no PATH ou defina ADB_PATH.", ex);
+        }
+
+        var stdoutTask = ReadLimitedBytesAsync(process.StandardOutput.BaseStream, maximumOutputBytes, cancellationToken);
+        var stderrTask = ReadLimitedAsync(process.StandardError, 16_384, cancellationToken);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+        try
+        {
+            await process.StandardInput.BaseStream.WriteAsync(standardInput, timeout.Token);
+            await process.StandardInput.BaseStream.FlushAsync(timeout.Token);
+            process.StandardInput.Close();
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            if (!cancellationToken.IsCancellationRequested)
+                throw new TimeoutException($"O comando adb excedeu {timeoutSeconds} segundos.");
+            throw;
+        }
+
+        var (bytes, truncated) = await stdoutTask;
+        var stderr = await stderrTask;
+        if (process.ExitCode != 0)
+        {
+            var detail = string.IsNullOrWhiteSpace(stderr.Text) ? "sem detalhes" : stderr.Text.Trim();
+            throw new InvalidOperationException($"adb terminou com código {process.ExitCode}: {detail}");
+        }
+        if (truncated)
+            throw new InvalidOperationException($"A saída binária excedeu o limite de {maximumOutputBytes} bytes.");
+        return bytes;
+    }
+
     public async Task<byte[]> RunBinaryAsync(
         IEnumerable<string> arguments,
         CancellationToken cancellationToken,

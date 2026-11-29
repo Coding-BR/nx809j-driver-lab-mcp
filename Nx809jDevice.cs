@@ -1,5 +1,7 @@
 using System.Security.Cryptography;
 using System.Buffers.Binary;
+using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 public sealed record Nx809jDeviceStatus(
@@ -28,14 +30,6 @@ public sealed record KernelDiagnostics(
     bool Truncated,
     DateTimeOffset CollectedAt);
 
-public sealed record StagedKernelModule(
-    string ModuleName,
-    string DevicePath,
-    string Sha256,
-    long ByteSize,
-    bool HubCandidateHashMatched,
-    string Instruction);
-
 public sealed record CollectedDeviceArtifact(
     string Model,
     string ArtifactKind,
@@ -44,6 +38,20 @@ public sealed record CollectedDeviceArtifact(
     long ByteSize,
     string Sha256,
     DateTimeOffset CollectedAt);
+
+public sealed record TouchSpiTraceResult(
+    string Model,
+    string AndroidRelease,
+    string BuildType,
+    string KernelRelease,
+    int DurationMilliseconds,
+    string[] TraceEvents,
+    string LocalPath,
+    string MetadataPath,
+    long ByteSize,
+    string Sha256,
+    DateTimeOffset CollectedAt,
+    string InterpretationLimitations);
 
 public sealed class Nx809jDevice(AdbClient adb)
 {
@@ -55,9 +63,20 @@ public sealed class Nx809jDevice(AdbClient adb)
         @"(?i)^\s*(?:getprop|uname|id|cat|zcat|ls|dmesg|grep|head|tail|wc|stat|sha256sum|ps|top|free|df)\b",
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
-    private static readonly Regex AllowedTemporaryMutation = new(
-        @"(?i)^\s*(?:echo\s+(?:0|1|nop)\s*>\s*/sys/kernel/(?:tracing|debug/tracing)/[a-z0-9_./-]+|insmod\s+/data/local/tmp/nx809j-driver-lab/[a-f0-9]{64}\.ko|rmmod\s+[a-z0-9_]+)\s*$",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly (string Group, string Name)[] TouchTraceEvents =
+    [
+        ("spi", "spi_message_submit"),
+        ("spi", "spi_message_start"),
+        ("spi", "spi_message_done"),
+        ("spi", "spi_transfer_start"),
+        ("spi", "spi_transfer_stop"),
+        ("irq", "irq_handler_entry"),
+        ("irq", "irq_handler_exit"),
+        ("qup_spi_trace", "spi_log_info")
+    ];
+
+    private const int TouchTraceDurationMilliseconds = 8_000;
+    private const int TouchTraceMaximumOutputBytes = 4 * 1024 * 1024;
 
     public async Task<Nx809jDeviceStatus> GetStatusAsync(CancellationToken cancellationToken)
     {
@@ -85,9 +104,8 @@ public sealed class Nx809jDevice(AdbClient adb)
             rootAvailable);
     }
 
-    public async Task<RootCommandResult> RunRootCommandAsync(
+    private async Task<RootCommandResult> RunRootCommandAsync(
         string command,
-        bool allowTemporaryChanges,
         int timeoutSeconds,
         CancellationToken cancellationToken)
     {
@@ -100,12 +118,8 @@ public sealed class Nx809jDevice(AdbClient adb)
         var readOnly = !command.Any(character => character is '\r' or '\n' or ';' or '>' or '<' or '`' or '$') &&
             !Regex.IsMatch(command, @"(?i)\bdmesg\s+-c\b", RegexOptions.CultureInvariant) &&
             Regex.Split(command, @"\s+\|\s+").All(ReadOnlyRootCommandSegment.IsMatch);
-        var allowedTemporaryMutation = allowTemporaryChanges && AllowedTemporaryMutation.IsMatch(command) &&
-            !command.Split('/', StringSplitOptions.RemoveEmptyEntries).Contains("..", StringComparer.Ordinal);
-        if (!readOnly && !allowedTemporaryMutation)
-            throw new InvalidOperationException("Use um comando de leitura permitido. Testes temporários aceitos: toggle de tracefs, insmod apenas de .ko na pasta MCP e rmmod; outras mutações são recusadas.");
-        if (allowTemporaryChanges && PersistentOrDestructive.IsMatch(command))
-            throw new InvalidOperationException("O comando pode alterar dados persistentes ou segurança do aparelho e foi recusado.");
+        if (!readOnly)
+            throw new InvalidOperationException("Este MCP permite apenas comandos root de leitura. Mutações de tracefs, carregamento de módulos, reinicialização e gravação estão fora do protocolo de coleta.");
 
         var device = await RequireNx809jAsync(cancellationToken);
         await EnsureRootAsync(device.Serial, cancellationToken);
@@ -124,58 +138,128 @@ public sealed class Nx809jDevice(AdbClient adb)
 
         const string modulesCommand = "cat /proc/modules | head -n 160";
         const string messagesCommand = "dmesg | grep -iE 'touch|tpd|finger|input|i2c|spi|goodix|synaptics|focaltech' | tail -n 160";
-        var modules = await RunRootCommandAsync(modulesCommand, false, 25, cancellationToken);
-        var messages = await RunRootCommandAsync(messagesCommand, false, 25, cancellationToken);
+        var modules = await RunRootCommandAsync(modulesCommand, 25, cancellationToken);
+        var messages = await RunRootCommandAsync(messagesCommand, 25, cancellationToken);
         var combined = $"== /proc/modules ==\n{modules.Output}\n== filtered dmesg ==\n{messages.Output}";
         return new KernelDiagnostics(device, $"{modulesCommand}; {messagesCommand}", combined,
             Sha256(combined), modules.Truncated || messages.Truncated, messages.ExecutedAt);
     }
 
-    public async Task<StagedKernelModule> StageCandidateModuleAsync(
-        string moduleName,
-        string localPath,
-        string expectedCandidateSha256,
+    public async Task<TouchSpiTraceResult> CollectTouchSpiTraceAsync(
+        bool consentToOneBoundedCapture,
         CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(moduleName) || moduleName.Length > 80)
-            throw new ArgumentException("module_name inválido.", nameof(moduleName));
-        if (!Regex.IsMatch(expectedCandidateSha256, @"^[a-f0-9]{64}$", RegexOptions.CultureInvariant))
-            throw new ArgumentException("expected_candidate_sha256 precisa ser SHA-256 hexadecimal minúsculo.", nameof(expectedCandidateSha256));
-        if (string.IsNullOrWhiteSpace(localPath))
-            throw new ArgumentException("local_path é obrigatório.", nameof(localPath));
-
-        var fullPath = Path.GetFullPath(localPath);
-        var file = new FileInfo(fullPath);
-        if (!file.Exists || !string.Equals(file.Extension, ".ko", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Informe um arquivo .ko existente no computador.");
-        if (file.Length is < 20 or > 20 * 1024 * 1024)
-            throw new InvalidOperationException("O módulo precisa ter entre 20 bytes e 20 MiB.");
-
-        var bytes = await File.ReadAllBytesAsync(fullPath, cancellationToken);
-        if (bytes.Length < 20 || bytes[0] != 0x7F || bytes[1] != (byte)'E' || bytes[2] != (byte)'L' ||
-            bytes[3] != (byte)'F' || bytes[4] != 2 || bytes[5] != 1 ||
-            BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(18, 2)) != 183)
-            throw new InvalidOperationException("O artefato não é um ELF64 little-endian para AArch64.");
-
-        var sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
-        if (!string.Equals(sha256, expectedCandidateSha256, StringComparison.Ordinal))
-            throw new InvalidOperationException("O SHA-256 local não corresponde ao candidate_sha256 do Hub.");
+        if (!consentToOneBoundedCapture)
+            throw new InvalidOperationException("A captura foi recusada: confirme explicitamente uma única coleta Perfetto de 8 segundos.");
 
         var device = await RequireNx809jAsync(cancellationToken);
-        await EnsureRootAsync(device.Serial, cancellationToken);
-        const string remoteDirectory = "/data/local/tmp/nx809j-driver-lab";
-        var remotePath = $"{remoteDirectory}/{sha256}.ko";
-        await adb.RunAsync(["-s", device.Serial, "shell", "mkdir", "-p", remoteDirectory], cancellationToken, 4096, 15);
-        await adb.RunAsync(["-s", device.Serial, "push", fullPath, remotePath], cancellationToken, 16_384, 120);
-        await adb.RunAsync(["-s", device.Serial, "shell", "su", "0", "chmod", "0700", remoteDirectory], cancellationToken, 4096, 10);
-        await adb.RunAsync(["-s", device.Serial, "shell", "su", "0", "chmod", "0600", remotePath], cancellationToken, 4096, 10);
-        var remoteHash = await adb.RunAsync(["-s", device.Serial, "shell", "su", "0", "sha256sum", remotePath], cancellationToken, 4096, 15);
-        var returnedHash = remoteHash.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-        if (!string.Equals(returnedHash, sha256, StringComparison.Ordinal))
-            throw new InvalidOperationException("O SHA-256 do arquivo staged no telefone não confere; não execute insmod.");
+        var buildType = await GetPropAsync(device.Serial, "ro.build.type", cancellationToken);
+        if (!string.Equals(buildType, "userdebug", StringComparison.Ordinal))
+            throw new InvalidOperationException($"A coleta exige a ROM userdebug prevista no protocolo; o aparelho informou build type '{buildType}'.");
 
-        return new StagedKernelModule(moduleName, remotePath, sha256, bytes.Length, true,
-            $"Para carregar somente durante o teste, chame run_nx809j_root_command com command=insmod {remotePath} e allow_temporary_changes=true. Remova o módulo com rmmod quando o teste terminar.");
+        var androidRelease = await GetPropAsync(device.Serial, "ro.build.version.release", cancellationToken);
+        var kernelRelease = (await adb.RunAsync(
+            ["-s", device.Serial, "shell", "uname", "-r"], cancellationToken, 4096, 10)).Text;
+        await EnsureRootAsync(device.Serial, cancellationToken);
+
+        try
+        {
+            await adb.RunAsync(
+                ["-s", device.Serial, "shell", "test", "-x", "/system/bin/perfetto"], cancellationToken, 4096, 10);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new NotSupportedException("/system/bin/perfetto não está disponível; a coleta parou sem tocar no tracefs.", ex);
+        }
+
+        foreach (var traceEvent in TouchTraceEvents)
+        {
+            var traceEventIdPath = $"/sys/kernel/tracing/events/{traceEvent.Group}/{traceEvent.Name}/id";
+            try
+            {
+                var id = await adb.RunAsync(
+                    ["-s", device.Serial, "shell", "su", "0", "cat", traceEventIdPath], cancellationToken, 4096, 10);
+                if (!int.TryParse(id.Text, out _))
+                    throw new NotSupportedException($"O tracepoint {traceEvent.Group}/{traceEvent.Name} não retornou um ID válido.");
+            }
+            catch (InvalidOperationException ex)
+            {
+                throw new NotSupportedException(
+                    $"O tracepoint {traceEvent.Group}/{traceEvent.Name} não está disponível. A coleta parou sem habilitar eventos manualmente.", ex);
+            }
+        }
+
+        var config = new StringBuilder()
+            .Append("duration_ms: ").Append(TouchTraceDurationMilliseconds).AppendLine()
+            .AppendLine("buffers { size_kb: 2048 fill_policy: DISCARD }")
+            .AppendLine("data_sources { config { name: \"linux.ftrace\" ftrace_config {");
+        foreach (var traceEvent in TouchTraceEvents)
+            config.Append("ftrace_events: \"").Append(traceEvent.Group).Append('/').Append(traceEvent.Name).AppendLine("\"");
+        config.AppendLine("} } }");
+
+        var traceBytes = await adb.RunBinaryWithInputAsync(
+            ["-s", device.Serial, "exec-out", "/system/bin/perfetto", "--txt", "-c", "-", "-o", "-"],
+            Encoding.UTF8.GetBytes(config.ToString()), cancellationToken,
+            TouchTraceMaximumOutputBytes, 45);
+        if (traceBytes.Length < 32)
+            throw new InvalidOperationException("Perfetto encerrou sem produzir um trace válido; nenhum arquivo de evidência foi gravado.");
+
+        var sha256 = Convert.ToHexStringLower(SHA256.HashData(traceBytes));
+        var collectedAt = DateTimeOffset.UtcNow;
+        var artifactDirectory = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "NX809JDriverLab", "MCP", "artifacts");
+        Directory.CreateDirectory(artifactDirectory);
+        var finalPath = Path.Combine(artifactDirectory, $"touch-spi-{sha256}.perfetto-trace");
+        var stagingPath = Path.Combine(artifactDirectory, $".touch-spi-{Guid.NewGuid():N}.trace.part");
+        var metadataPath = Path.Combine(artifactDirectory, $"touch-spi-{sha256}.json");
+
+        try
+        {
+            if (File.Exists(finalPath))
+            {
+                var existingHash = Convert.ToHexStringLower(
+                    SHA256.HashData(await File.ReadAllBytesAsync(finalPath, cancellationToken)));
+                if (!string.Equals(existingHash, sha256, StringComparison.Ordinal))
+                    throw new InvalidOperationException("O arquivo local existente não corresponde ao hash do trace recebido.");
+            }
+            else
+            {
+                await File.WriteAllBytesAsync(stagingPath, traceBytes, cancellationToken);
+                File.Move(stagingPath, finalPath);
+            }
+
+            var traceEventNames = TouchTraceEvents.Select(traceEvent => $"{traceEvent.Group}/{traceEvent.Name}").ToArray();
+            var metadata = new
+            {
+                schemaVersion = 1,
+                model = device.Model,
+                androidRelease,
+                buildType,
+                kernelRelease,
+                source = "Perfetto linux.ftrace",
+                durationMilliseconds = TouchTraceDurationMilliseconds,
+                maximumTraceBytes = TouchTraceMaximumOutputBytes,
+                traceEvents = traceEventNames,
+                byteSize = traceBytes.LongLength,
+                sha256,
+                userConfirmedOneBoundedCapture = true,
+                collectedAt,
+                interpretationLimitations = "Shows SPI and IRQ events during the touch window. It does not provide a C function call graph, prove function semantics, or validate a candidate kernel module."
+            };
+            await File.WriteAllTextAsync(metadataPath,
+                JsonSerializer.Serialize(metadata, new JsonSerializerOptions { WriteIndented = true }), cancellationToken);
+
+            return new TouchSpiTraceResult(
+                device.Model, androidRelease, buildType, kernelRelease, TouchTraceDurationMilliseconds,
+                traceEventNames, finalPath, metadataPath, traceBytes.LongLength, sha256, collectedAt,
+                metadata.interpretationLimitations);
+        }
+        finally
+        {
+            if (File.Exists(stagingPath))
+                File.Delete(stagingPath);
+        }
     }
 
     public async Task<CollectedDeviceArtifact> CollectKheadersModuleAsync(CancellationToken cancellationToken)
@@ -186,7 +270,7 @@ public sealed class Nx809jDevice(AdbClient adb)
         var device = await RequireNx809jAsync(cancellationToken);
         await EnsureRootAsync(device.Serial, cancellationToken);
 
-        var sizeResult = await RunRootCommandAsync($"stat -c %s {remotePath}", false, 15, cancellationToken);
+        var sizeResult = await RunRootCommandAsync($"stat -c %s {remotePath}", 15, cancellationToken);
         if (!long.TryParse(sizeResult.Output.Trim(), out var remoteSize) || remoteSize is < 20 or > maximumBytes)
             throw new InvalidOperationException("O kheaders.ko do aparelho não tem tamanho válido ou excede o limite local de 20 MiB.");
 
