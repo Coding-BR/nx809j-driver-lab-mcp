@@ -39,6 +39,7 @@ Restart the AI client. The Hub MCP endpoint is `https://redmagic.idealcreative.c
 
 - `get_nx809j_device_status` verifies there is exactly one authorized NX809J and confirms root with `su 0 id -u`.
 - `collect_nx809j_kernel_diagnostics` reads `/proc/modules` and filtered touch/input/I2C/SPI kernel messages. It returns data locally; it does not publish it.
+- `collect_nx809j_kernel_config_flags` reads only six fixed build/KMI flags from `/proc/config.gz`; it reports the source as unsupported when the file is unavailable.
 - `collect_nx809j_kheaders_module` reads only `/system_dlkm/lib/modules/kheaders.ko`, checks its size and ELF architecture, and saves it under the current Windows user's local app-data directory with a content-addressed filename. It does not load or publish the module.
 - `capture_nx809j_touch_spi_trace` performs one user-confirmed, 8-second Perfetto capture with a fixed set of SPI/IRQ events, a 4 MiB output cap, and support checks. It writes a content-addressed trace and metadata JSON to local app data; it does not modify tracefs or publish to the Hub.
 - No MCP tool exposes arbitrary root shell commands, stages candidate modules on the phone, or loads/unloads modules. Device operations use fixed, purpose-built read-only queries and the bounded Perfetto capture.
@@ -70,13 +71,11 @@ GPL-3.0-or-later. See [LICENSE](LICENSE).
 
 ## Read-only kernel configuration
 
-If the running kernel exposes /proc/config.gz, the root-command allowlist permits a read-only zcat query for selected build flags:
+Use the fixed `collect_nx809j_kernel_config_flags` operation to read only the selected build flags from `/proc/config.gz`:
 
-~~~powershell
-zcat /proc/config.gz | grep -E '^(CONFIG_MODVERSIONS|CONFIG_EXTENDED_MODVERSIONS|CONFIG_MODULE_REL_CRCS|CONFIG_IKCONFIG_PROC|CONFIG_LTO_CLANG|CONFIG_CFI_CLANG)='
-~~~
+`CONFIG_MODVERSIONS`, `CONFIG_EXTENDED_MODVERSIONS`, `CONFIG_MODULE_REL_CRCS`, `CONFIG_IKCONFIG_PROC`, `CONFIG_LTO_CLANG`, and `CONFIG_CFI_CLANG`.
 
-This reports configuration flags only. It does not provide Module.symvers or prove that a candidate matches the running kernel ABI.
+If `/proc/config.gz` is absent, the MCP reports the source as unsupported and does not try another path. These flags do not provide `Module.symvers` or prove that a candidate matches the running kernel ABI.
 
 ## Read-only kheaders collection
 

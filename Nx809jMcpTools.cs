@@ -15,6 +15,11 @@ public sealed class Nx809jMcpTools(Nx809jDevice device, HubPublisher hub)
     public Task<KernelDiagnostics> CollectKernelDiagnostics(CancellationToken cancellationToken = default) =>
         device.CollectKernelDiagnosticsAsync(cancellationToken);
 
+    [McpServerTool(Name = "collect_nx809j_kernel_config_flags", UseStructuredContent = true),
+     Description("Lê somente seis flags KMI/build fixas de /proc/config.gz por su 0. Não aceita comando ou caminho fornecido pelo agente; retorna unsupported se a fonte não estiver disponível.")]
+    public Task<KernelConfigFlagsResult> CollectKernelConfigFlags(CancellationToken cancellationToken = default) =>
+        device.CollectKernelConfigFlagsAsync(cancellationToken);
+
     [McpServerTool(Name = "collect_nx809j_kheaders_module", UseStructuredContent = true),
      Description("Copia somente o arquivo fixo /system_dlkm/lib/modules/kheaders.ko do NX809J para armazenamento local, depois de validar UID 0, tamanho máximo de 20 MiB e ELF64/AArch64. Retorna caminho local e SHA-256. É uma leitura: não carrega o módulo nem envia o arquivo ao Hub.")]
     public Task<CollectedDeviceArtifact> CollectKheadersModule(CancellationToken cancellationToken = default) =>

@@ -30,6 +30,14 @@ public sealed record KernelDiagnostics(
     bool Truncated,
     DateTimeOffset CollectedAt);
 
+public sealed record KernelConfigFlagsResult(
+    string Model,
+    string KernelRelease,
+    string[] Flags,
+    bool ConfigAvailable,
+    string OutputSha256,
+    DateTimeOffset CollectedAt);
+
 public sealed record CollectedDeviceArtifact(
     string Model,
     string ArtifactKind,
@@ -143,6 +151,44 @@ public sealed class Nx809jDevice(AdbClient adb)
         var combined = $"== /proc/modules ==\n{modules.Output}\n== filtered dmesg ==\n{messages.Output}";
         return new KernelDiagnostics(device, $"{modulesCommand}; {messagesCommand}", combined,
             Sha256(combined), modules.Truncated || messages.Truncated, messages.ExecutedAt);
+    }
+
+    public async Task<KernelConfigFlagsResult> CollectKernelConfigFlagsAsync(CancellationToken cancellationToken)
+    {
+        var device = await RequireNx809jAsync(cancellationToken);
+        await EnsureRootAsync(device.Serial, cancellationToken);
+
+        try
+        {
+            await adb.RunAsync(
+                ["-s", device.Serial, "shell", "su", "0", "test", "-r", "/proc/config.gz"], cancellationToken, 4096, 10);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new NotSupportedException("/proc/config.gz não está legível neste kernel; a consulta encerrou sem tentar outra fonte.", ex);
+        }
+
+        const string command = "zcat /proc/config.gz | grep -E '^(CONFIG_MODVERSIONS|CONFIG_EXTENDED_MODVERSIONS|CONFIG_MODULE_REL_CRCS|CONFIG_IKCONFIG_PROC|CONFIG_LTO_CLANG|CONFIG_CFI_CLANG)='";
+        var kernelRelease = (await adb.RunAsync(
+            ["-s", device.Serial, "shell", "uname", "-r"], cancellationToken, 4096, 10)).Text;
+
+        string output;
+        try
+        {
+            output = (await RunRootCommandAsync(command, 20, cancellationToken)).Output;
+        }
+        catch (InvalidOperationException ex) when (ex.Message.Contains("código 1: sem detalhes", StringComparison.Ordinal))
+        {
+            output = string.Empty;
+        }
+
+        var flags = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(line => line.StartsWith("CONFIG_", StringComparison.Ordinal) && line.Contains('='))
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+        return new KernelConfigFlagsResult(
+            device.Model, kernelRelease, flags, true, Sha256(output), DateTimeOffset.UtcNow);
     }
 
     public async Task<TouchSpiTraceResult> CollectTouchSpiTraceAsync(
